@@ -1,0 +1,9 @@
+Package {
+    name: "ls"
+    src: "src"
+    entry: "ls.main"
+    ffi: Ffi {
+        symbols: ["ls_account_name", "ls_local_stamp", "ls_link_target"]
+        common: Link { c_sources: ["os_metadata.c"] }
+    }
+}

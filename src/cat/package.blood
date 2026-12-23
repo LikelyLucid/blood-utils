@@ -1,0 +1,6 @@
+Package {
+    name: "bcat"
+    src: "."
+    entry: "bcat.main"
+    ffi: Ffi { symbols: ["splice", "sendfile"] }
+}

@@ -1,0 +1,7 @@
+/// `tail`: output the last part of files in Blood.
+Package {
+    name: "tail"
+    src: "src"
+    entry: "tail.main"
+    ffi: Ffi {}
+}

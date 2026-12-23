@@ -1,0 +1,6 @@
+Package {
+    name: "base64"
+    src: "."
+    entry: "base64.main"
+    ffi: Ffi {}
+}

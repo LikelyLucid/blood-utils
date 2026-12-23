@@ -1,0 +1,9 @@
+Package {
+    name: "bfind"
+    src: "."
+    entry: "bfind.main"
+    ffi: Ffi {
+        symbols: ["bfind_*"]
+        linux: Link { c_sources: ["platform.c"] }
+    }
+}

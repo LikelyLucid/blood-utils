@@ -1,0 +1,263 @@
+namespace ls
+
+
+@derive(Copy)
+priv struct Options {
+    all: bool = false,
+    almost_all: bool = false,
+    reverse: bool = false,
+    long_format: bool = false,
+    directory_itself: bool = false,
+}
+
+priv fn named(name: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(name)
+    bytes
+}
+
+priv fn error_text(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+}
+
+priv fn path_error(context: str, path: std.bytes.Bytes, err: std.os.Errno) needs { std.sys.Stdio } {
+    let message = named(context)
+    message.push_str(" '")
+    message.push_bytes(path.view_of())
+    message.push_str("': ")
+    message.push_str(err.message())
+    message.push_byte('\n')
+    try { std.sys.Stdio.write_err_bytes(message.view_of())? } catch { std.sys.IoError { .. } => error_text("ls: error writing diagnostics") }
+}
+
+priv fn ascending(a: std.bytes.Bytes, b: std.bytes.Bytes) -> Ordering {
+    std.bytes.cmp(a.view_of(), b.view_of())
+}
+
+priv fn sort_names(mut names: Vec<std.bytes.Bytes>, reverse: bool) {
+    if reverse {
+        names.sort_by { a, b => ascending(b, a) }
+    } else {
+        names.sort_by { a, b => ascending(a, b) }
+    }
+}
+
+priv fn append_name(mut out: std.bytes.Bytes, name: [u8]) {
+    let start: u64 = 0
+    for index in 0u64..name.len() {
+        if name[index] == '\n' {
+            out.push_bytes(name[start..index])
+            out.push_byte('?')
+            start = index + 1u64
+        }
+    }
+    out.push_bytes(name[start..name.len()])
+}
+
+priv fn row(mut output: std.bytes.Bytes, name: std.bytes.Bytes) {
+    append_name(mut output, name.view_of())
+    output.push_byte('\n')
+}
+
+priv fn list(dir: std.os.DirFd, opts: Options) -> (std.bytes.Bytes, u8)
+    needs { std.os.Libc, Metadata, std.sys.Clock, std.sys.Stdio } fails { std.os.Errno } {
+    let names: Vec<std.bytes.Bytes> = []
+    if opts.all {
+        names.push(named("."))
+        names.push(named(".."))
+    }
+    let cursor = std.os.DirCursor.new()
+    let block = std.bytes.Bytes.new()
+    let total: u64 = 0
+    while cursor.read_chunk(dir, mut block, 65536u64)? {
+        while cursor.next_in_chunk(block)? is .Some(entry) {
+            if block.byte(entry.name_off) != '.' || opts.all || opts.almost_all {
+                let name = std.bytes.Bytes.with_capacity(entry.name_len)
+                name.push_bytes(block.view_range(entry.name_off, entry.name_off + entry.name_len))
+                total += entry.name_len + 1
+                names.push(move name)
+            }
+        }
+    }
+    sort_names(mut names, opts.reverse)
+    if opts.long_format {
+        let rows: Vec<LongRow> = []
+        let status: u8 = 0
+        for name in names {
+            let result = try dir.fstatat_bytes(name.view_of(), std.os.AT_SYMLINK_NOFOLLOW)
+            match result {
+                .Ok(st) => { rows.push(LongRow { name: name.clone(), stat: st }) }
+                .Err(err) => {
+                    path_error("ls: cannot access", name, err)
+                    status = 1u8
+                }
+            }
+        }
+        let (output, links_status) = long_output(rows, true, dir.borrow_dir().raw_fd())
+        return (output, std.num.max(status, links_status))
+    }
+    let output = std.bytes.Bytes.with_capacity(total)
+    for name in names {
+        row(mut output, name)
+    }
+    (output, 0u8)
+}
+
+priv fn is_directory(st: std.sys.CStat) -> bool {
+    std.sys.stat_mode(st) & 61440u16 == 16384u16
+}
+
+priv fn is_symlink(st: std.sys.CStat) -> bool {
+    std.sys.stat_mode(st) & 61440u16 == 40960u16
+}
+
+priv fn dir_operand(path: std.bytes.Bytes, st: std.sys.CStat, opts: Options) -> bool needs { std.os.Libc } {
+    if opts.directory_itself {
+        return false
+    }
+    if is_directory(st) {
+        return true
+    }
+    if !opts.long_format && is_symlink(st) {
+        return try { is_directory(std.os.stat_bytes(path.view_of())?) } catch { std.os.Errno { .. } => false }
+    }
+    false
+}
+
+priv fn emit(output: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(output.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            error_text("ls: write error")
+            false
+        }
+    }
+}
+
+priv fn show_dir(path: std.bytes.Bytes, opts: Options, header: bool, separator: bool)
+    -> u8 needs { std.os.Libc, std.sys.Stdio, Metadata, std.sys.Clock } {
+    let dir = try { std.os.DirFd.open_dir_bytes(path.view_of())? } catch {
+        std.os.Errno { code } => {
+            path_error("ls: cannot open directory", path, std.os.Errno { code })
+            return 2u8
+        }
+    }
+    let (entries, status) = try { list(dir, opts)? } catch {
+        std.os.Errno { code } => {
+            std.os.DirFd.close_quiet(move dir)
+            path_error("ls: reading directory", path, std.os.Errno { code })
+            return 2u8
+        }
+    }
+    std.os.DirFd.close_quiet(move dir)
+    if header {
+        let output = std.bytes.Bytes.new()
+        if separator { output.push_byte('\n') }
+        append_name(mut output, path.view_of())
+        output.push_str(":\n")
+        if !emit(output) { return 2u8 }
+    }
+    if !emit(entries) { return 2u8 }
+    status
+}
+
+priv fn show_paths(mut paths: Vec<std.bytes.Bytes>, opts: Options) -> u8 needs { std.os.Libc, std.sys.Stdio, Metadata, std.sys.Clock } {
+    let header = paths.len() > 1u64
+    sort_names(mut paths, opts.reverse)
+    let output = std.bytes.Bytes.new()
+    let dirs: Vec<std.bytes.Bytes> = []
+    let rows: Vec<LongRow> = []
+    let status: u8 = 0
+    for path in paths {
+        let result = try std.os.lstat_bytes(path.view_of())
+        match result {
+            .Ok(st) => {
+                if dir_operand(path, st, opts) {
+                    dirs.push(path.clone())
+                } else if opts.long_format {
+                    rows.push(LongRow { name: path.clone(), stat: st })
+                } else {
+                    row(mut output, path)
+                }
+            }
+            .Err(err) => {
+                path_error("ls: cannot access", path, err)
+                status = 2u8
+            }
+        }
+    }
+    if opts.long_format {
+        let (long_listing, links_status) = long_output(rows, false, std.os.AT_FDCWD)
+        output = move long_listing
+        status = std.num.max(status, links_status)
+    }
+    let separator = !output.is_empty()
+    if !emit(output) { return 2u8 }
+    for dir in dirs {
+        let result = show_dir(dir, opts, header, separator)
+        if result < 2u8 { separator = true }
+        status = std.num.max(status, result)
+    }
+    status
+}
+
+priv fn invalid_option(option: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    let text = option.to_str() ?? "?"
+    error_text("ls: unrecognized option '$text'")
+    error_text("Try 'ls --help' for more information.")
+    2u8
+}
+
+priv fn run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, Metadata, std.sys.Clock } {
+    let opts = Options {}
+    let parsing = true
+    let paths: Vec<std.bytes.Bytes> = []
+    let args = std.os.args_bytes()
+    for arg in args {
+        if !parsing || arg.len() < 2u64 || arg.byte(0u64) != '-' {
+            paths.push(arg.clone())
+        } else if arg.byte(1u64) == '-' {
+            let text = arg.to_str() ?? ""
+            match text {
+                "--" => { parsing = false }
+                "--all" => { opts.all = true }
+                "--almost-all" => { opts.almost_all = true }
+                "--directory" => { opts.directory_itself = true }
+                "--reverse" => { opts.reverse = true }
+                "--help" => {
+                    let _ = emit(named("Usage: ls [-1aAdlr] [--] [FILE]...\nList paths in byte order. Use -l for metadata.\n"))
+                    return 0u8
+                }
+                _ => { return invalid_option(arg) }
+            }
+        } else {
+            for index in 1u64..arg.len() {
+                match arg.byte(index) {
+                    '1' => {}
+                    'a' => { opts.all = true }
+                    'A' => { opts.almost_all = true }
+                    'l' => { opts.long_format = true }
+                    'd' => { opts.directory_itself = true }
+                    'r' => { opts.reverse = true }
+                    letter => {
+                        let message = named("ls: invalid option -- '")
+                        message.push_byte(letter)
+                        message.push_str("'\nTry 'ls --help' for more information.\n")
+                        let _ = try { std.sys.Stdio.write_err_bytes(message.view_of())? } catch { std.sys.IoError { .. } => error_text("ls: error writing diagnostics") }
+                        return 2u8
+                    }
+                }
+            }
+        }
+    }
+    if paths.is_empty() { paths.push(named(".")) }
+    show_paths(mut paths, opts)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Metadata } {
+        run()
+    }
+}

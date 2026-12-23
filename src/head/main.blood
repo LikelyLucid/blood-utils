@@ -1,0 +1,471 @@
+namespace head
+
+@derive(Copy)
+priv enum Headers { Auto, Always, Never }
+
+@derive(Copy)
+priv struct Options {
+    count: u64,
+    bytes: bool,
+    omit_last: bool,
+    separator: u8,
+    headers: Headers,
+}
+
+priv enum Parsed {
+    Run { options: Options, inputs: Vec<std.bytes.Bytes> },
+    Help,
+    Version,
+}
+
+priv enum Fault {
+    Usage { message: str },
+    Read { errno: std.os.Errno },
+    Write { kind: std.sys.IoKind },
+}
+
+priv fn digit(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+priv fn suffix_factor(suffix: str) -> u64 fails { Fault } {
+    if suffix.is_empty() { return 1u64 }
+    if suffix == "b" { return 512u64 }
+    let first = suffix.byte(0u64)
+    let power: u64 = match first {
+        'K' => 1u64,
+        'k' => 1u64,
+        'M' => 2u64,
+        'm' => 2u64,
+        'G' => 3u64,
+        'T' => 4u64,
+        'P' => 5u64,
+        'E' => 6u64,
+        'Z' => 7u64,
+        'Y' => 8u64,
+        'R' => 9u64,
+        'Q' => 10u64,
+        _ => fail Fault.Usage { message: "invalid count suffix" },
+    }
+    let unit: u64 = match suffix[1u64..suffix.len()] {
+        "" => 1024u64,
+        "B" => 1000u64,
+        "iB" => 1024u64,
+        _ => fail Fault.Usage { message: "invalid count suffix" },
+    }
+    let factor: u64 = 1u64
+    for _ in 0u64..power {
+        if factor > std.u64.MAX / unit { return std.u64.MAX }
+        factor *= unit
+    }
+    factor
+}
+
+priv fn set_count(mut options: Options, value: str, bytes: bool) fails { Fault } {
+    let start: u64 = if value.starts_with("-") || value.starts_with("+") { 1u64 } else { 0u64 }
+    let end: u64 = start
+    let number: u64 = 0u64
+    while end < value.len() && digit(value.byte(end)) {
+        let next = (value.byte(end) - '0').to_u64()
+        if number > (std.u64.MAX - next) / 10u64 {
+            number = std.u64.MAX
+        } else {
+            number = number * 10u64 + next
+        }
+        end += 1u64
+    }
+    if end == start { fail Fault.Usage { message: "invalid count '$value'" } }
+    let factor = suffix_factor(value[end..value.len()])?
+    options.count = if number > std.u64.MAX / factor { std.u64.MAX } else { number * factor }
+    options.bytes = bytes
+    options.omit_last = value.starts_with("-")
+}
+
+priv fn parse(args: Vec<std.bytes.Bytes>) -> Parsed needs { std.sys.Env } fails { Fault } {
+    let options = Options { count: 10u64, bytes: false, omit_last: false,
+                            separator: '\n', headers: Headers.Auto }
+    let inputs: Vec<std.bytes.Bytes> = []
+    let positional = false
+    let stop_at_operand = std.sys.Env.var("POSIXLY_CORRECT").is_some()
+    let at: u64 = 0u64
+    while at < args.len() {
+        let raw: [u8] = args[at].view_of()
+        at += 1u64
+        if positional || raw.len < 2u64 || raw[0u64] != '-' {
+            let input = std.bytes.Bytes.with_capacity(raw.len)
+            input.push_bytes(raw)
+            inputs.push(move input)
+            if stop_at_operand { positional = true }
+            continue
+        }
+        if std.bytes.eq(raw, b"--") {
+            positional = true
+            continue
+        }
+        let word: str = try { std.bytes.to_str(raw)? } catch {
+            std.Malformed { .. } => fail Fault.Usage { message: "invalid option" },
+        }
+        if word.starts_with("--") {
+            let split = word.find("=") ?? word.len()
+            let name = word[0u64..split]
+            if name == "--lines" || name == "--bytes" {
+                let value: str = if split < word.len() {
+                    word[(split + 1u64)..word.len()].clone()
+                } else {
+                    if at >= args.len() { fail Fault.Usage { message: "$name requires a count" } }
+                    let next = try { args[at].to_str()? } catch {
+                        std.Malformed { .. } => fail Fault.Usage { message: "invalid count" },
+                    }
+                    at += 1u64
+                    next
+                }
+                set_count(mut options, value, name == "--bytes")?
+                continue
+            }
+            match word {
+                "--help" => return Parsed.Help,
+                "--version" => return Parsed.Version,
+                "--quiet" => options.headers = Headers.Never,
+                "--silent" => options.headers = Headers.Never,
+                "--verbose" => options.headers = Headers.Always,
+                "--zero-terminated" => options.separator = 0u8,
+                _ => fail Fault.Usage { message: "unknown option '$word'" },
+            }
+            continue
+        }
+        if at == 1u64 && digit(word.byte(1u64)) {
+            let end: u64 = 2u64
+            while end < word.len() && digit(word.byte(end)) { end += 1u64 }
+            let trailer = word[end..word.len()]
+            let bytes = trailer != "" && trailer != "l"
+            if trailer == "b" || trailer == "k" || trailer == "m" {
+                set_count(mut options, word[1u64..word.len()], true)?
+            } else if trailer == "" || trailer == "l" || trailer == "c" {
+                set_count(mut options, word[1u64..end], bytes)?
+            } else {
+                fail Fault.Usage { message: "invalid obsolete count '$word'" }
+            }
+            continue
+        }
+        let flag: u64 = 1u64
+        while flag < word.len() {
+            let letter = word.byte(flag)
+            flag += 1u64
+            if letter == 'n' || letter == 'c' {
+                let value: str = if flag < word.len() {
+                    word[flag..word.len()].clone()
+                } else {
+                    if at >= args.len() { fail Fault.Usage { message: "$word requires a count" } }
+                    let next = try { args[at].to_str()? } catch {
+                        std.Malformed { .. } => fail Fault.Usage { message: "invalid count" },
+                    }
+                    at += 1u64
+                    next
+                }
+                set_count(mut options, value, letter == 'c')?
+                break
+            }
+            match letter {
+                'v' => options.headers = Headers.Always,
+                'q' => options.headers = Headers.Never,
+                'z' => options.separator = 0u8,
+                _ => fail Fault.Usage { message: "unknown option '$word'" },
+            }
+        }
+    }
+    Parsed.Run { options, inputs: move inputs }
+}
+
+priv fn output(bytes: [u8]) needs { std.sys.Stdio } fails { Fault } {
+    try { std.sys.Stdio.write_out(bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Write { kind },
+    }
+}
+
+priv fn read(fd: std.os.Fd, mut data: [u8]) -> u64 needs { std.os.Libc } fails { Fault } {
+    try { fd.read(mut data)? } catch {
+        std.os.Errno { code } => fail Fault.Read { errno: std.os.Errno { code } },
+    }
+}
+
+priv fn prefix_bytes(fd: std.os.Fd, count: u64, mut buffer: [u8])
+    needs { std.os.Libc, std.sys.Stdio } fails { Fault } {
+    let remaining = count
+    while remaining > 0u64 {
+        let limit = std.num.min(remaining, buffer.len)
+        let used = read(fd, mut buffer[0u64..limit])?
+        if used == 0u64 { break }
+        output(buffer[0u64..used])?
+        remaining -= used
+    }
+}
+
+priv fn prefix_lines(fd: std.os.Fd, options: Options, mut buffer: [u8])
+    needs { std.os.Libc, std.sys.Stdio } fails { Fault } {
+    let remaining = options.count
+    while remaining > 0u64 {
+        let used = read(fd, mut buffer)?
+        if used == 0u64 { break }
+        let data = buffer[0u64..used]
+        let scanned: u64 = 0u64
+        // Up to 64 delimiters fit in a block, so none can be the stopping point
+        // while more than 64 lines remain.
+        while remaining > 64u64 && used - scanned >= 64u64 {
+            let lo = (std.simd.u8x32.load(data, scanned) == options.separator).bitmask()
+            let hi = (std.simd.u8x32.load(data, scanned + 32u64) == options.separator).bitmask()
+            remaining -= lo.popcount().to_u64() + hi.popcount().to_u64()
+            scanned += 64u64
+        }
+        let cursor: u64 = 0u64
+        let hits = std.bytes.hits(options.separator, scanned)
+        while hits.next(data) is .Some(index) {
+            remaining -= 1u64
+            if remaining == 0u64 {
+                cursor = index + 1u64
+                break
+            }
+        }
+        if remaining == 0u64 {
+            if cursor < used {
+                // On seekable input, leave the descriptor at the first unprinted byte.
+                try {
+                    let _ = fd.lseek(cursor.to_i64() - used.to_i64(), std.os.SEEK_CUR)?
+                } catch {
+                    std.os.Errno { code } => {
+                        if code != std.os.ESPIPE {
+                            fail Fault.Read { errno: std.os.Errno { code } }
+                        }
+                    },
+                }
+            }
+            output(buffer[0u64..cursor])?
+            break
+        }
+        output(buffer[0u64..used])?
+    }
+}
+
+priv fn omit_suffix(fd: std.os.Fd, options: Options, mut buffer: [u8])
+    needs { std.os.Libc, std.sys.Stdio } fails { Fault } {
+    let input = std.bytes.Bytes.new()
+    loop {
+        let used = read(fd, mut buffer)?
+        if used == 0u64 { break }
+        input.push_bytes(buffer[0u64..used])
+    }
+    let data = input.view_of()
+    let end = data.len
+    if options.bytes {
+        end -= std.num.min(end, options.count)
+    } else if options.count > 0u64 && end > 0u64 {
+        let remaining = options.count
+        end -= 1u64
+        while end > 0u64 {
+            end -= 1u64
+            if data[end] == options.separator {
+                remaining -= 1u64
+                if remaining == 0u64 {
+                    end += 1u64
+                    break
+                }
+            }
+        }
+    }
+    output(data[0u64..end])?
+}
+
+priv fn diagnostic(prefix: [u8], name: [u8], suffix: str) needs { std.os.Libc } {
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(prefix)
+    text.push_bytes(name)
+    text.push_str(suffix)
+    std.os.write_stderr(text.view_of())
+}
+
+priv fn push_header_name(mut header: std.bytes.Bytes, name: [u8]) {
+    let quote = name.len == 0u64
+    let single = false
+    let double = false
+    let escape = false
+    for byte in name {
+        single = single || byte == '\''
+        double = double || byte == '"'
+        escape = escape || byte < 32u8 || byte >= 127u8
+        quote = quote || std.bytes.find_byte_opt(b" !\"$&'()*:;<=>?[\\^`|", byte).is_some()
+    }
+    if !quote && !escape {
+        header.push_bytes(name)
+        return
+    }
+    if single && !double && !escape && !std.bytes.find_byte_opt(name, '$').is_some()
+        && !std.bytes.find_byte_opt(name, '`').is_some()
+        && !std.bytes.find_byte_opt(name, '\\').is_some() {
+        header.push_byte('"')
+        header.push_bytes(name)
+        header.push_byte('"')
+        return
+    }
+    if name.len == 0u64 {
+        header.push_str("''")
+        return
+    }
+    let quoted = false
+    let escaped = false
+    for byte in name {
+        if byte < 32u8 || byte >= 127u8 {
+            if quoted { header.push_byte('\'') }
+            if !escaped { header.push_str("$'") }
+            quoted = false
+            escaped = true
+            match byte {
+                '\n' => header.push_str("\\n"),
+                '\r' => header.push_str("\\r"),
+                '\t' => header.push_str("\\t"),
+                7u8 => header.push_str("\\a"),
+                8u8 => header.push_str("\\b"),
+                11u8 => header.push_str("\\v"),
+                12u8 => header.push_str("\\f"),
+                _ => {
+                    header.push_byte('\\')
+                    header.push_byte('0' + byte / 64u8)
+                    header.push_byte('0' + (byte / 8u8) % 8u8)
+                    header.push_byte('0' + byte % 8u8)
+                },
+            }
+        } else {
+            if escaped { header.push_byte('\'') }
+            escaped = false
+            if byte == '\'' {
+                if quoted { header.push_byte('\'') }
+                header.push_str("\\'")
+                quoted = false
+            } else {
+                if !quoted { header.push_byte('\'') }
+                header.push_byte(byte)
+                quoted = true
+            }
+        }
+    }
+    if quoted || escaped { header.push_byte('\'') }
+}
+
+priv fn process_input(raw: [u8], options: Options, show_header: bool, mut emitted: bool) -> u8
+    needs { std.os.Libc, std.sys.Stdio } {
+    let stdin = std.bytes.eq(raw, b"-")
+    let name: [u8] = if stdin { b"standard input" } else { raw }
+    let fd = if stdin {
+        std.os.from_raw(0)
+    } else {
+        try { std.os.open_bytes(raw, std.os.O_RDONLY, 0u32)? } catch {
+            std.os.Errno { code } => {
+                let message = std.os.Errno { code }.message()
+                diagnostic(b"head: cannot open '", name, "' for reading: $message\n")
+                return 1u8
+            },
+        }
+    }
+    let status: u8 = try {
+        if show_header {
+            let header = std.bytes.Bytes.new()
+            if emitted { header.push_byte('\n') }
+            header.push_str("==> ")
+            push_header_name(mut header, name)
+            header.push_str(" <==\n")
+            output(header.view_of())?
+            emitted = true
+        }
+        let buffer: [u8; 65536] = [0u8; 65536]
+        if options.omit_last && options.count == 0u64 {
+            prefix_bytes(fd, std.u64.MAX, mut buffer)?
+        } else if options.omit_last {
+            omit_suffix(fd, options, mut buffer)?
+        } else if options.bytes {
+            prefix_bytes(fd, options.count, mut buffer)?
+        } else {
+            prefix_lines(fd, options, mut buffer)?
+        }
+        0u8
+    } catch {
+        Fault.Read { errno } => {
+            let message = errno.message()
+            diagnostic(b"head: error reading '", name, "': $message\n")
+            1u8
+        },
+        Fault.Write { kind } => {
+            std.sys.Stdio.eprintln("head: write error: $kind")
+            2u8
+        },
+        Fault.Usage { message } => {
+            std.sys.Stdio.eprintln("head: $message")
+            1u8
+        },
+    }
+    if stdin {
+        let _ = std.os.into_raw(move fd)
+    } else {
+        try { std.os.close(move fd)? } catch {
+            std.os.Errno { code } => {
+                let message = std.os.Errno { code }.message()
+                diagnostic(b"head: error closing '", name, "': $message\n")
+                if status == 0u8 { return 1u8 }
+            },
+        }
+    }
+    status
+}
+
+priv fn print_info(text: [u8]) -> u8 needs { std.sys.Stdio } {
+    try {
+        output(text)?
+        0u8
+    } catch {
+        Fault.Write { kind } => {
+            std.sys.Stdio.eprintln("head: write error: $kind")
+            1u8
+        },
+        Fault.Read { .. } => 1u8,
+        Fault.Usage { .. } => 1u8,
+    }
+}
+
+priv fn execute() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args_bytes()
+    let parsed = try { parse(args)? } catch {
+        Fault.Usage { message } => {
+            std.sys.Stdio.eprintln("head: $message")
+            return 1u8
+        },
+        Fault.Read { .. } => return 1u8,
+        Fault.Write { .. } => return 1u8,
+    }
+    match parsed {
+        Parsed.Help => {
+            print_info(b"Usage: head [OPTION]... [FILE]...\nPrint the first 10 lines of each FILE. Read stdin when FILE is - or omitted.\n  -n, --lines=NUM       print NUM lines\n  -c, --bytes=NUM       print NUM bytes\n                        negative NUM omits the last NUM lines or bytes\n  -q, --quiet          suppress file headers\n  -v, --verbose        always show file headers\n  -z, --zero-terminated  use NUL as the line delimiter\n")
+        },
+        Parsed.Version => print_info(b"head (Blood) 0.1.0\n"),
+        Parsed.Run { options, inputs } => {
+            let show_header = match options.headers {
+                Headers.Auto => inputs.len() > 1u64,
+                Headers.Always => true,
+                Headers.Never => false,
+            }
+            let emitted = false
+            if inputs.len() == 0u64 {
+                return std.num.min(1u8, process_input(b"-", options, show_header, mut emitted))
+            }
+            let status: u8 = 0u8
+            for input in inputs {
+                let result = process_input(input.view_of(), options, show_header, mut emitted)
+                if result == 2u8 { return 1u8 }
+                if result != 0u8 { status = 1u8 }
+            }
+            status
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc } {
+        execute()
+    }
+}

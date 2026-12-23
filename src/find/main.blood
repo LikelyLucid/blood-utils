@@ -1,0 +1,268 @@
+namespace bfind
+
+extern service Platform {
+    fn init_locale() -> () = "bfind_init_locale"
+    fn open(path: [u8]) -> u64 = "bfind_open"
+    fn read(walk: u64) -> u64 = "bfind_read"
+    fn errno() -> i32 = "bfind_errno"
+    fn close(walk: u64) -> i32 = "bfind_close"
+    fn state(entry: u64) -> u8 = "bfind_state"
+    fn descend(walk: u64, max_depth: i32) -> i32 = "bfind_descend"
+    fn kind(entry: u64) -> u8 = "bfind_kind"
+    fn name_matches(entry: u64, pattern: [u8], root_name: [u8], literal_suffix: u8) -> u8 = "bfind_name_matches"
+    fn print(entry: u64, terminator: u8) -> i32 = "bfind_print"
+    fn flush() -> i32 = "bfind_flush"
+    fn path_error(entry: u64, root: [u8]) -> () = "bfind_path_error"
+}
+
+priv struct Command {
+    roots: Vec<Root> = [],
+    expression: Vec<Term> = [],
+    max_depth: i32 = 2147483647,
+}
+
+priv struct Root {
+    path: std.bytes.Bytes,
+    name: std.bytes.Bytes,
+}
+
+priv struct Term {
+    operation: u8,
+    mask: u32 = 0,
+    pattern: std.bytes.Bytes = std.bytes.Bytes.new(),
+    terminator: u8 = 0,
+    literal_suffix: u8 = 0,
+}
+
+priv enum UsageError {
+    Invalid { message: str },
+}
+
+priv fn type_bit(letter: u8) -> u32 {
+    match letter {
+        'b' => 1,
+        'c' => 2,
+        'd' => 4,
+        'p' => 8,
+        'f' => 16,
+        'l' => 32,
+        's' => 64,
+        _ => 0,
+    }
+}
+
+priv fn parse_type(word: [u8]) -> u32 fails { UsageError } {
+    let mask: u32 = 0
+    let expect_type = true
+    for byte in word {
+        if expect_type {
+            let bit = type_bit(byte)
+            if bit == 0 || (mask & bit) != 0 {
+                fail .Invalid { message: "invalid argument to -type" }
+            }
+            mask = mask | bit
+        } else if byte != ',' {
+            fail .Invalid { message: "invalid argument to -type" }
+        }
+        expect_type = !expect_type
+    }
+    if expect_type {
+        fail .Invalid { message: "invalid argument to -type" }
+    }
+    mask
+}
+
+priv fn is_literal_suffix(word: [u8]) -> u8 {
+    if word.len() == 0 || word[0] != '*' {
+        return 0
+    }
+    for byte in word[1..word.len()] {
+        if byte == '*' || byte == '?' || byte == '[' || byte == '\\' {
+            return 0
+        }
+    }
+    1
+}
+
+priv fn parse_depth(word: [u8]) -> i32 fails { UsageError } {
+    if word.len() == 0 {
+        fail .Invalid { message: "invalid argument to -maxdepth" }
+    }
+    let depth: u64 = 0
+    for byte in word {
+        if byte < '0' || byte > '9' {
+            fail .Invalid { message: "invalid argument to -maxdepth" }
+        }
+        depth = depth * 10 + (byte - '0').to_u64()
+        if depth > 2147483647 {
+            fail .Invalid { message: "-maxdepth argument out of range" }
+        }
+    }
+    depth.to_i32()
+}
+
+priv fn terminated(word: [u8]) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(word.len() + 1)
+    bytes.push_bytes(word)
+    bytes.push_byte(0)
+    bytes
+}
+
+priv fn make_root(word: [u8]) -> Root {
+    let end = word.len()
+    while end > 1 && word[end - 1] == '/' {
+        end -= 1
+    }
+    let start = end
+    if end == 1 && word[0] == '/' {
+        start = 0
+    } else {
+        while start > 0 && word[start - 1] != '/' {
+            start -= 1
+        }
+    }
+    Root { path: terminated(word), name: terminated(word[start..end]) }
+}
+
+priv fn parse(args: Vec<std.bytes.Bytes>) -> Command fails { UsageError } {
+    let command = Command {}
+    let index: u64 = 0
+    // Accept GNU's explicit physical traversal and end-of-options marker.
+    while index < args.len() {
+        let first = args[index].to_str() ?? ""
+        if first == "--" {
+            index += 1
+            break
+        }
+        if first != "-P" {
+            break
+        }
+        index += 1
+    }
+    while index < args.len() {
+        let word = args[index].view_of()
+        if (word.len() > 1 && word[0] == '-') ||
+            (word.len() == 1 && (word[0] == '!' || word[0] == '(' || word[0] == ')')) {
+            break
+        }
+        command.roots.push(make_root(word))
+        index += 1
+    }
+    if command.roots.len() == 0 {
+        command.roots.push(make_root(std.bytes.of_str(".")))
+    }
+    let has_output = false
+    while index < args.len() {
+        let option = args[index].to_str() ?? "<non-UTF-8>"
+        index += 1
+        if option == "-print" || option == "-print0" {
+            let separator: u8 = if option == "-print" { 10 } else { 0 }
+            command.expression.push(Term { operation: 'p', terminator: separator })
+            has_output = true
+        } else if option == "-maxdepth" || option == "-type" || option == "-name" {
+            if index == args.len() {
+                fail .Invalid { message: "missing argument to $option" }
+            }
+            let word = args[index].view_of()
+            index += 1
+            if option == "-maxdepth" {
+                command.max_depth = parse_depth(word)?
+            } else if option == "-type" {
+                command.expression.push(Term { operation: 't', mask: parse_type(word)? })
+            } else {
+                command.expression.push(Term { operation: 'n', pattern: terminated(word), literal_suffix: is_literal_suffix(word) })
+            }
+        } else {
+            fail .Invalid { message: "unsupported expression: $option" }
+        }
+    }
+    if !has_output {
+        command.expression.push(Term { operation: 'p', terminator: 10 })
+    }
+    command
+}
+
+priv fn evaluate(command: Command, entry: u64, root: Root) -> bool needs { Platform } {
+    for term in command.expression {
+        if term.operation == 't' {
+            if (term.mask & type_bit(Platform.kind(entry))) == 0 {
+                return true
+            }
+        } else if term.operation == 'n' {
+            if Platform.name_matches(entry, term.pattern.view_of(), root.name.view_of(), term.literal_suffix) == 0 {
+                return true
+            }
+        } else if Platform.print(entry, term.terminator) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn visit_root(command: Command, root: Root) -> i32 needs { Platform } {
+    let path = root.path.view_of()
+    let walk = Platform.open(path)
+    if walk == 0 {
+        Platform.path_error(0, path)
+        return 1
+    }
+    let status: i32 = 0
+    while true {
+        let entry = Platform.read(walk)
+        if entry == 0 {
+            if Platform.errno() != 0 {
+                Platform.path_error(0, path)
+                status = 1
+            }
+            break
+        }
+        let state = Platform.state(entry)
+        if state == 'e' {
+            Platform.path_error(entry, path)
+            status = 1
+            continue
+        }
+        if !evaluate(command, entry, root) {
+            status = 2
+            break
+        }
+        if state == 'd' && Platform.descend(walk, command.max_depth) != 0 {
+            Platform.path_error(entry, path)
+            status = 1
+        }
+    }
+    if Platform.close(walk) != 0 && status == 0 {
+        Platform.path_error(0, path)
+        status = 1
+    }
+    status
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Platform } {
+        Platform.init_locale()
+        let args = provide { std.os.Argv } { std.os.args_bytes() }
+        let command = parse(args) catch {
+            UsageError.Invalid { message } => {
+                std.sys.Stdio.eprintln("bfind: $message")
+                return 1
+            },
+        }
+        let status: u8 = 0
+        for root in command.roots {
+            let outcome = visit_root(command, root)
+            if outcome != 0 {
+                status = 1
+            }
+            if outcome == 2 {
+                std.sys.Stdio.eprintln("bfind: error writing standard output")
+                return 1
+            }
+        }
+        if Platform.flush() != 0 {
+            std.sys.Stdio.eprintln("bfind: error writing standard output")
+            return 1
+        }
+        status
+    }
+}

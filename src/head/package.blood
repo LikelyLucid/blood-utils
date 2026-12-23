@@ -1,0 +1,6 @@
+Package {
+    name: "head"
+    src: "."
+    entry: "head.main"
+    ffi: Ffi {}
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "nl"
+    src: "."
+    entry: "nl.main"
+}

@@ -1,0 +1,7 @@
+result
+result-*
+.blood/
+.blood-db/
+.cache/
+__pycache__/
+measurements/

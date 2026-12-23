@@ -1,0 +1,138 @@
+/// In-memory adaptation of the SIMD line scan in src/head/main.blood.
+/// The reader, sink, and seek-back model exclude syscalls from timed work.
+/// Keep this copy in sync with the CLI and verify against the byte-wise oracle.
+namespace head_kernel_bench;
+
+// BEGIN verbatim src/head/main.blood:3-13
+@derive(Copy)
+priv enum Headers { Auto, Always, Never }
+
+@derive(Copy)
+priv struct Options {
+    count: u64,
+    bytes: bool,
+    omit_last: bool,
+    separator: u8,
+    headers: Headers,
+}
+// END verbatim src/head/main.blood:3-13
+
+/// In-memory stand-in for the input descriptor consumed by `prefix`
+/// (main.blood:191). `bytes` is the fixture; `pos` is the descriptor cursor.
+priv struct MemoryInput {
+    bytes: Vec<u8>,
+    pos: u64,
+}
+
+/// In-memory counterpart of `read` (main.blood:185-189): copy up to
+/// `data.len` fixture bytes at the current cursor into `data`, advance the
+/// cursor, and return the byte count (0 at EOF).
+priv fn read(mut input: MemoryInput, mut data: [u8]) -> u64 {
+    let pos: u64 = input.pos
+    let available: u64 = input.bytes.len() - pos
+    let n: u64 = std.num.min(available, data.len)
+    if n > 0u64 {
+        let src: [u8] = input.bytes.view_of()
+        let _ = std.slice.copy_bytes(mut data[0u64..n], src[pos..pos + n])
+    }
+    input.pos = pos + n
+    n
+}
+
+/// In-memory counterpart of the relative `lseek` in `prefix` (main.blood:214-223).
+/// `offset` is `cursor - used` (non-positive), so the cursor ends at the first
+/// unprinted byte just as a seekable descriptor would.
+priv fn lseek(mut input: MemoryInput, offset: i64) {
+    let next: i64 = input.pos.to_i64() + offset
+    if next >= 0i64 {
+        input.pos = next.to_u64()
+    }
+}
+
+/// In-memory counterpart of `output` (main.blood:179-183): append the emitted
+/// slice to the caller's preallocated sink instead of calling `write_out`.
+priv fn output(mut sink: std.bytes.Bytes, bytes: [u8]) {
+    sink.push_bytes(bytes)
+}
+
+/// In-memory adaptation of `prefix` from src/head/main.blood.
+///
+/// The line scan uses the same 64-byte counting loop and final hit search
+/// as prefix_lines in split/main.blood. Its read, seek, and output are modeled in memory.
+priv fn prefix_memory(mut input: MemoryInput, options: Options, mut buffer: [u8], mut sink: std.bytes.Bytes) {
+    let remaining = options.count
+    while remaining > 0u64 {
+        let limit = if options.bytes { std.num.min(remaining, buffer.len) } else { buffer.len }
+        let used = read(mut input, mut buffer[0u64..limit])
+        if used == 0u64 { break }
+        if options.bytes {
+            output(mut sink, buffer[0u64..used])
+            remaining -= used
+            continue
+        }
+        let data = buffer[0u64..used]
+        let scanned: u64 = 0u64
+        // Up to 64 delimiters fit in a block, so none can be the stopping point
+        // while more than 64 lines remain.
+        while remaining > 64u64 && used - scanned >= 64u64 {
+            let lo = (std.simd.u8x32.load(data, scanned) == options.separator).bitmask()
+            let hi = (std.simd.u8x32.load(data, scanned + 32u64) == options.separator).bitmask()
+            remaining -= lo.popcount().to_u64() + hi.popcount().to_u64()
+            scanned += 64u64
+        }
+        let cursor: u64 = 0u64
+        let hits = std.bytes.hits(options.separator, scanned)
+        while hits.next(data) is .Some(index) {
+            remaining -= 1u64
+            if remaining == 0u64 {
+                cursor = index + 1u64
+                break
+            }
+        }
+        if remaining == 0u64 {
+            if cursor < used {
+                // On seekable input, leave the descriptor at the first unprinted byte.
+                lseek(mut input, cursor.to_i64() - used.to_i64())
+            }
+            output(mut sink, buffer[0u64..cursor])
+            break
+        }
+        output(mut sink, buffer[0u64..used])
+    }
+}
+
+/// Fixed 32-byte line fixture (31 cycling `a..z` bytes + '\n') used by the
+/// benchmarks. 8192 lines = 262144 bytes = four 65536-byte `prefix` buffers.
+priv const LINE_LEN: u64 = 32u64;
+priv const LINE_FILL: u64 = LINE_LEN - 1u64;
+priv const FIXTURE_LINES: u64 = 8192u64;
+priv const FIXTURE_BYTES: u64 = FIXTURE_LINES * LINE_LEN;
+priv const PREFIX_BUFFER: u64 = 65536u64;
+
+priv fn make_line_fixture(lines: u64) -> Vec<u8> {
+    let data = Vec.with_capacity<u8>(lines * LINE_LEN)
+    for line in 0u64..lines {
+        for col in 0u64..LINE_FILL {
+            let byte: u64 = 97u64 + ((line + col) % 26u64)
+            data.push(byte.to_u8())
+        }
+        data.push('\n')
+    }
+    data
+}
+
+/// O(1) digest of the produced prefix: output length, final descriptor cursor,
+/// and sampled output bytes. Full output bytes are verified in kernel_tests.
+priv fn prefix_checksum(out: [u8], cursor: u64) -> u64 {
+    let n: u64 = out.len
+    if n == 0u64 {
+        return cursor.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    }
+    let first: u64 = out[0u64].to_u64()
+    let mid: u64 = out[n / 2u64].to_u64()
+    let last: u64 = out[n - 1u64].to_u64()
+    let h: u64 = n.wrapping_mul(0x0000_0100_0000_01b3u64)
+    h = h ^ cursor.rotate_left(32u64)
+    h = h ^ (first << 8u64) ^ (mid << 16u64) ^ (last << 24u64)
+    h
+}

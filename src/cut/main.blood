@@ -1,0 +1,437 @@
+@derive(Copy)
+priv enum Mode { Unset, Bytes, Fields }
+
+@derive(Copy)
+priv struct Span { first: u64, last: u64 }
+
+priv struct Options {
+    mode: Mode = .Unset,
+    spans: Vec<Span> = [],
+    separator: u8 = '\n',
+    delimiter: u8 = '\t',
+    delimiter_set: bool = false,
+    output_delimiter: std.bytes.Bytes = std.bytes.Bytes.new(),
+    output_set: bool = false,
+    suppress: bool = false,
+    complement: bool = false,
+    paths: Vec<str> = [],
+    early_exit: bool = false
+}
+
+priv enum Usage { Invalid { message: str } }
+
+priv fn parse_number(value: str) -> u64 fails { Usage } {
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte < '0' || byte > '9' {
+            fail .Invalid { message: "invalid range" }
+        }
+    }
+    let n = try { std.num.parse_u64(value)? } catch {
+        std.Malformed { .. } => fail .Invalid { message: "invalid position" },
+        std.Overflow { .. } => fail .Invalid { message: "position is too large" }
+    }
+    if n == 0 {
+        fail .Invalid { message: "positions are numbered from 1" }
+    }
+    n
+}
+
+priv fn parse_span(value: str) -> Span fails { Usage } {
+    let dash = value.find("-") ?? value.len()
+    if dash == value.len() {
+        let index = parse_number(value)?
+        return Span { first: index, last: index }
+    }
+    if value.len() == 1 {
+        fail .Invalid { message: "invalid range with no endpoint" }
+    }
+    let first: u64 = if dash == 0 { 1 } else { parse_number(value[0..dash])? }
+    let last: u64 = if dash + 1 == value.len() {
+        std.u64.MAX
+    } else {
+        parse_number(value[dash + 1..value.len()])?
+    }
+    if last < first {
+        fail .Invalid { message: "invalid decreasing range" }
+    }
+    Span { first: first, last: last }
+}
+
+priv fn select_mode(mut options: Options, mode: Mode, list: str) -> () fails { Usage } {
+    if !(options.mode is .Unset) {
+        fail .Invalid { message: "only one list may be specified" }
+    }
+    options.mode = mode
+    let start: u64 = 0
+    for i in 0..list.len() {
+        let byte = list.byte(i)
+        if byte == ',' || byte == ' ' || byte == '\t' {
+            options.spans.push(parse_span(list[start..i])?)
+            start = i + 1
+        }
+    }
+    options.spans.push(parse_span(list[start..list.len()])?)
+}
+
+priv fn option_arg(mut options: Options, key: u8, value: str) -> () fails { Usage } {
+    match key {
+        'b' | 'c' => select_mode(mut options, .Bytes, value)?,
+        'f' => select_mode(mut options, .Fields, value)?,
+        'd' => {
+            if value.len() > 1 {
+                fail .Invalid { message: "the delimiter must be a single byte" }
+            }
+            options.delimiter = if value.is_empty() { 0 } else { value.byte(0) }
+            options.delimiter_set = true
+        },
+        'O' => {
+            options.output_delimiter.clear()
+            if value.is_empty() {
+                options.output_delimiter.push_byte(0)
+            } else {
+                options.output_delimiter.push_str(value)
+            }
+            options.output_set = true
+        },
+        _ => fail .Invalid { message: "unknown option" }
+    }
+}
+
+priv fn option_flag(mut options: Options, key: u8) -> () fails { Usage } {
+    match key {
+        // C locale has no partial multibyte characters to suppress.
+        'n' => {},
+        's' => options.suppress = true,
+        'z' => options.separator = 0,
+        _ => fail .Invalid { message: "unknown option" }
+    }
+}
+
+priv fn sort_and_merge(mut spans: Vec<Span>, complement: bool) -> Vec<Span> {
+    spans.sort_by() { a, b =>
+        if a.first < b.first { .Less } else if a.first > b.first { .Greater } else { .Equal }
+    }
+    let merged: Vec<Span> = []
+    let current = spans[0]
+    for i in 1..spans.len() {
+        let next = spans[i]
+        if next.first <= current.last {
+            if next.last > current.last {
+                current.last = next.last
+            }
+        } else {
+            merged.push(current)
+            current = next
+        }
+    }
+    merged.push(current)
+    if !complement {
+        return merged
+    }
+    let inverse: Vec<Span> = []
+    let start: u64 = 1
+    for span in merged {
+        if start < span.first {
+            inverse.push(Span { first: start, last: span.first - 1 })
+        }
+        if span.last == std.u64.MAX {
+            return inverse
+        }
+        start = span.last + 1
+    }
+    inverse.push(Span { first: start, last: std.u64.MAX })
+    inverse
+}
+
+priv fn parse_args(args: Vec<str>) -> Options needs { std.sys.Stdio } fails { Usage, std.sys.IoError } {
+    let options = Options {}
+    let after_separator = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if after_separator || arg == "-" || !arg.starts_with("-") {
+            options.paths.push(arg.clone())
+        } else if arg == "--" {
+            after_separator = true
+        } else if arg.starts_with("--") {
+            let eq = arg.find("=") ?? arg.len()
+            let long = arg[2..eq]
+            let key: u8 = match long {
+                "bytes" => 'b',
+                "characters" => 'c',
+                "fields" => 'f',
+                "delimiter" => 'd',
+                "output-delimiter" => 'O',
+                _ => 0
+            }
+            if key != 0 {
+                if eq < arg.len() {
+                    option_arg(mut options, key, arg[eq + 1..arg.len()])?
+                } else {
+                    if i == args.len() {
+                        fail .Invalid { message: "option requires an argument" }
+                    }
+                    option_arg(mut options, key, args[i])?
+                    i += 1
+                }
+            } else {
+                if eq < arg.len() {
+                    fail .Invalid { message: "unexpected option argument" }
+                }
+                match long {
+                    "complement" => options.complement = true,
+                    "only-delimited" => option_flag(mut options, 's')?,
+                    "zero-terminated" => option_flag(mut options, 'z')?,
+                    "no-partial" => option_flag(mut options, 'n')?,
+                    "help" => {
+                        std.sys.Stdio.write_out(std.bytes.of_str("Usage: cut (-b LIST | -c LIST | -f LIST) [OPTION]... [FILE]...\nSelect byte positions or delimited fields. Character positions use C locale rules.\nOptions: -d DELIM, -O STRING, -s, -z, -n, --complement\n"))?
+                        options.early_exit = true
+                        return options
+                    },
+                    "version" => {
+                        std.sys.Stdio.write_out(std.bytes.of_str("bcut 0.1 (Blood)\n"))?
+                        options.early_exit = true
+                        return options
+                    },
+                    _ => fail .Invalid { message: "unknown option" }
+                }
+            }
+        } else {
+            let at: u64 = 1
+            while at < arg.len() {
+                let key = arg.byte(at)
+                at += 1
+                if key == 'b' || key == 'c' || key == 'f' || key == 'd' || key == 'O' {
+                    if at < arg.len() {
+                        option_arg(mut options, key, arg[at..arg.len()])?
+                    } else {
+                        if i == args.len() {
+                            fail .Invalid { message: "option requires an argument" }
+                        }
+                        option_arg(mut options, key, args[i])?
+                        i += 1
+                    }
+                    break
+                }
+                option_flag(mut options, key)?
+            }
+        }
+    }
+    if options.mode is .Unset {
+        fail .Invalid { message: "you must specify a list of bytes, characters, or fields" }
+    }
+    if !(options.mode is .Fields) && (options.delimiter_set || options.suppress) {
+        fail .Invalid { message: "input delimiter and -s require field selection" }
+    }
+    if !options.output_set && options.mode is .Fields {
+        options.output_delimiter.push_byte(options.delimiter)
+    }
+    let spans = sort_and_merge(mut options.spans, options.complement)
+    options.spans = move spans
+    if options.paths.is_empty() {
+        options.paths.push("-")
+    }
+    options
+}
+
+priv fn find_byte(data: [u8], byte: u8, start: u64) -> u64 {
+    let i = start
+    let target = std.simd.u8x32.splat(byte)
+    while data.len() - i >= 32 {
+        let hits = (std.simd.u8x32.load(data, i) == target).bitmask()
+        if hits != 0 {
+            return i + hits.trailing_zeros().to_u64()
+        }
+        i += 32
+    }
+    while i < data.len() && data[i] != byte {
+        i += 1
+    }
+    i
+}
+
+priv fn emit_bytes(mut output: std.bytes.Bytes, line: [u8], options: Options) -> () {
+    let wrote = false
+    for span in options.spans {
+        if span.first > line.len() {
+            break
+        }
+        if wrote && options.output_set {
+            output.push_bytes(options.output_delimiter.view_of())
+        }
+        let end = std.num.min(span.last, line.len())
+        output.push_bytes(line[span.first - 1..end])
+        wrote = true
+    }
+    output.push_byte(options.separator)
+}
+
+priv fn emit_fields(mut output: std.bytes.Bytes, line: [u8], options: Options, terminal_field: bool) -> () {
+    if options.spans.is_empty() && options.suppress {
+        return
+    }
+    let end = find_byte(line, options.delimiter, 0)
+    if end == line.len() && !terminal_field {
+        if !options.suppress {
+            output.push_bytes(line)
+            output.push_byte(options.separator)
+        }
+        return
+    }
+    let first = true
+    let start: u64 = 0
+    let field: u64 = 1
+    let written = false
+    let range: u64 = 0
+    while range < options.spans.len() {
+        let span = options.spans[range]
+        if field > span.last {
+            range += 1
+        } else {
+            let stop = if first { end } else { find_byte(line, options.delimiter, start) }
+            first = false
+            if field >= span.first {
+                if written {
+                    output.push_bytes(options.output_delimiter.view_of())
+                }
+                output.push_bytes(line[start..stop])
+                written = true
+            }
+            if stop == line.len() {
+                break
+            }
+            start = stop + 1
+            field += 1
+        }
+    }
+    if written || !options.suppress || end != line.len() {
+        output.push_byte(options.separator)
+    }
+}
+
+priv fn emit_record(mut output: std.bytes.Bytes, line: [u8], options: Options) -> () {
+    if options.mode is .Fields {
+        emit_fields(mut output, line, options, false)
+    } else {
+        emit_bytes(mut output, line, options)
+    }
+}
+
+priv fn cut_chunk(mut output: std.bytes.Bytes, mut pending: std.bytes.Bytes, data: [u8], options: Options) -> () {
+    if options.mode is .Fields && options.separator == options.delimiter {
+        // An interior separator ends a field here. Only EOF ends the record.
+        pending.push_bytes(data)
+        return
+    }
+    let start: u64 = 0
+    while start < data.len() {
+        let end = find_byte(data, options.separator, start)
+        if end == data.len() {
+            pending.push_bytes(data[start..end])
+            break
+        }
+        if pending.is_empty() {
+            emit_record(mut output, data[start..end], options)
+        } else {
+            pending.push_bytes(data[start..end])
+            emit_record(mut output, pending.view_of(), options)
+            pending.clear()
+        }
+        start = end + 1
+    }
+}
+
+priv fn emit_pending(mut output: std.bytes.Bytes, pending: std.bytes.Bytes, options: Options) -> () {
+    if pending.is_empty() {
+        return
+    }
+    if options.mode is .Fields && options.separator == options.delimiter {
+        let terminal = pending.byte(pending.len() - 1) == options.separator
+        let end = if terminal { pending.len() - 1 } else { pending.len() }
+        emit_fields(mut output, pending.view_range(0, end), options, terminal)
+    } else {
+        emit_record(mut output, pending.view_of(), options)
+    }
+}
+
+priv fn stream(options: Options, path: str) -> () needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if path == "-" {
+        stream_stdin(options)?
+    } else {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer { std.sys.Fs.close(move fd) ?? () }
+        stream_file(options, fd)?
+    }
+}
+
+priv struct Stream {
+    chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131072),
+    output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131072),
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn flush_chunk(mut stream: Stream, options: Options) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    cut_chunk(mut stream.output, mut stream.pending, stream.chunk.view_of(), options)
+    std.sys.Stdio.write_out(stream.output.view_of())?
+    stream.output.clear()
+    stream.chunk.clear()
+}
+
+priv fn finish_stream(mut stream: Stream, options: Options) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    emit_pending(mut stream.output, stream.pending, options)
+    std.sys.Stdio.write_out(stream.output.view_of())?
+}
+
+priv fn stream_stdin(options: Options) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let state = Stream {}
+    while std.sys.Stdio.read_in(mut state.chunk)? > 0 {
+        flush_chunk(mut state, options)?
+    }
+    finish_stream(mut state, options)?
+}
+
+priv fn stream_file(options: Options, fd: std.os.Fd) -> () needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let state = Stream {}
+    while std.sys.Fs.read_some(fd, mut state.chunk)? > 0 {
+        flush_chunk(mut state, options)?
+    }
+    finish_stream(mut state, options)?
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { Usage, std.sys.IoError } {
+    let options = parse_args(std.os.args())?
+    if options.early_exit {
+        return 0
+    }
+    let status: u8 = 0
+    for path in options.paths {
+        try { stream(options, path)? } catch {
+            std.sys.IoError { kind, path: error_path } => {
+                if error_path == "<stdout>" {
+                    std.sys.Stdio.eprintln("cut: write error: $kind")
+                    return 1
+                }
+                std.sys.Stdio.eprintln("cut: $path: $kind")
+                status = 1
+            }
+        }
+    }
+    status
+}
+
+pub fn bcut.main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()? } catch {
+            Usage.Invalid { message } => {
+                std.sys.Stdio.eprintln("cut: $message")
+                1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cut: output error")
+                1
+            }
+        }
+    }
+}

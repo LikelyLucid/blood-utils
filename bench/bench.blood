@@ -1,0 +1,68 @@
+/// Discoverable native benchmarks for the head line-prefix kernel.
+///
+/// Each benchmark runs the in-memory adaptation of `prefix` from
+/// src/head/main.blood over a deterministic 262144-byte fixture of
+/// 32-byte lines (8192 lines, four 65536-byte `prefix` buffers). Fixture
+/// construction and output-buffer allocation happen once before `b.step()`;
+/// the timed loop only resets the cursor, clears the preallocated sink, runs
+/// the kernel, and folds an O(1) checksum.
+///
+/// Stopping offsets exercised:
+///   early       -n 10     stop at byte 320 (inside first buffer)
+///   mid         -n 512    stop at byte 16384 (inside first buffer)
+///   late        -n 2040   stop at byte 65280 (256 bytes before buffer end)
+///   chunk_edge  -n 2048   stop at byte 65536 (exactly at buffer end)
+///   multichunk  -n 5000   stop at byte 160000 (inside third buffer)
+///   eof         -n 9000   scan all 262144 bytes (four buffers) to EOF
+namespace head_kernel_bench;
+
+/// Stops after 10 lines at byte 320 (default head count).
+pub fn bench_prefix_lines_early(mut b: std.perf.Bencher) -> u64 {
+    run_line_prefix(mut b, 10u64)
+}
+
+/// Stops after 512 lines at byte 16384.
+pub fn bench_prefix_lines_mid(mut b: std.perf.Bencher) -> u64 {
+    run_line_prefix(mut b, 512u64)
+}
+
+/// Stops after 2040 lines at byte 65280, 256 bytes before the first buffer ends.
+pub fn bench_prefix_lines_late(mut b: std.perf.Bencher) -> u64 {
+    run_line_prefix(mut b, 2040u64)
+}
+
+/// Stops after 2048 lines at byte 65536, exactly at the first buffer boundary.
+pub fn bench_prefix_lines_chunk_edge(mut b: std.perf.Bencher) -> u64 {
+    run_line_prefix(mut b, 2048u64)
+}
+
+/// Stops after 5000 lines at byte 160000, inside the third 65536-byte buffer.
+pub fn bench_prefix_lines_multichunk(mut b: std.perf.Bencher) -> u64 {
+    run_line_prefix(mut b, 5000u64)
+}
+
+/// Count exceeds the 8192 fixture lines, so the kernel scans and emits all 262144 bytes.
+pub fn bench_prefix_lines_eof(mut b: std.perf.Bencher) -> u64 {
+    run_line_prefix(mut b, 9000u64)
+}
+
+priv fn run_line_prefix(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let input = MemoryInput { bytes: make_line_fixture(FIXTURE_LINES), pos: 0u64 }
+    let options = Options {
+        count,
+        bytes: false,
+        omit_last: false,
+        separator: '\n',
+        headers: Headers.Never,
+    }
+    let buffer: [u8; 65536] = [0u8; 65536]
+    let out = std.bytes.Bytes.with_capacity(FIXTURE_BYTES)
+    let acc: u64 = 0u64
+    while b.step() {
+        input.pos = 0u64
+        out.clear()
+        prefix_memory(mut input, options, mut buffer, mut out)
+        acc = acc.wrapping_add(prefix_checksum(out.view_of(), input.pos))
+    }
+    acc
+}

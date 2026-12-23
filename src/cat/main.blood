@@ -1,0 +1,267 @@
+namespace bcat
+
+priv const CHUNK: u64 = 131072u64
+priv const SPLICE_CHUNK: u64 = 1048576u64
+priv const S_IFMT: u16 = 61440u16
+priv const S_IFIFO: u16 = 4096u16
+priv const S_IFCHR: u16 = 8192u16
+
+/// Linux `splice(2)`: moves bytes between a pipe and another descriptor without user-space
+/// copies. `off_in`/`off_out` are null so the descriptors' own offsets advance, as `read`
+/// and `write` would. Negative results raise `std.os.Errno`.
+priv extern service LinuxSplice {
+    @target(os = "linux")
+    fn sendfile(fd_out: i32, fd_in: i32, @ptr offset: Option<[i64]>, len: std.ffi.CSize) -> i64 fails { std.os.Errno } = "sendfile";
+
+    @target(os = "linux")
+    fn splice(fd_in: i32, @ptr off_in: Option<[i64]>, fd_out: i32, @ptr off_out: Option<[i64]>, len: std.ffi.CSize, flags: u32) -> i64 fails { std.os.Errno } = "splice";
+}
+
+@derive(Copy)
+priv enum Outcome {
+    Done,
+    InputError,
+    OutputError,
+}
+
+@derive(Copy)
+priv enum SpliceOutcome {
+    Fallback,
+    BrokenPipe,
+}
+
+@derive(Copy)
+priv struct OutputState {
+    regular_id: Option<std.sys.FileId>,
+    pipe: bool,
+    file_or_character_device: bool,
+}
+
+@derive(Copy)
+priv struct Numbering {
+    enabled: bool,
+    line: u64,
+    at_start: bool,
+}
+
+priv fn number_chunk(data: [u8], mut out: std.bytes.Bytes, mut numbering: Numbering) {
+    out.clear()
+    let at: u64 = 0
+    while at < data.len {
+        if numbering.at_start {
+            let line: u64 = numbering.line
+            let limit: u64 = 100000
+            while limit > 1 && line < limit {
+                out.push_byte(32u8)
+                limit /= 10
+            }
+            out.push_u64(line)
+            out.push_byte(9u8)
+            numbering.line += 1
+        }
+        let newline: u64 = std.bytes.find_byte(data, at, data.len, 10u8)
+        numbering.at_start = newline < data.len
+        let end: u64 = if numbering.at_start { newline + 1 } else { data.len }
+        out.push_bytes(data[at..end])
+        at = end
+    }
+}
+
+priv fn output(data: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(data)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bcat: standard output: $kind")
+            false
+        },
+    }
+}
+
+/// One `fstat(1)`: the output's regular-file identity for the same-file guard and whether it is
+/// a pipe (FIFO), where Linux `splice(2)` applies.
+priv fn inspect_output(fd: std.os.Fd) -> OutputState needs { std.sys.Fs } {
+    let stat: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => return OutputState { regular_id: .None, pipe: false, file_or_character_device: false },
+    }
+    let kind = stat.mode & S_IFMT
+    OutputState {
+        regular_id: if stat.kind is .File { stat.file_id() } else { .None },
+        pipe: kind == S_IFIFO,
+        file_or_character_device: (stat.kind is .File) || kind == S_IFCHR,
+    }
+}
+
+priv fn regular_stat(fd: std.os.Fd) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let stat: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if stat.kind is .File { .Some(stat) } else { .None }
+}
+
+/// Fall back from the current descriptor position if splice cannot make progress. A buffered
+/// read confirms EOF because some virtual files can report zero from splice despite having data.
+priv fn splice_stream(fd: std.os.Fd) -> SpliceOutcome needs { LinuxSplice } {
+    if std.os.target() is .Linux {
+        let src: i32 = fd.borrow().raw_fd()
+        let limit = std.ffi.CSize.from_u64(SPLICE_CHUNK)
+        loop {
+            let moved: i64 = try {
+                LinuxSplice.splice(src, .None, 1, .None, limit, 0u32)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    if code == std.os.EPIPE { return .BrokenPipe }
+                    return .Fallback
+                },
+            }
+            if moved == 0i64 { return .Fallback }
+        }
+    } else {
+        .Fallback
+    }
+}
+
+/// Use the kernel's file transfer path when the output is not a pipe. On error
+/// or zero progress, the ordinary loop resumes at the current source offset.
+priv fn sendfile_stream(fd: std.os.Fd) needs { LinuxSplice } {
+    if std.os.target() is .Linux {
+        let src: i32 = fd.borrow().raw_fd()
+        let limit = std.ffi.CSize.from_u64(SPLICE_CHUNK)
+        loop {
+            let moved: i64 = try { LinuxSplice.sendfile(1, src, .None, limit)? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    return
+                },
+            }
+            if moved == 0i64 { return }
+        }
+    }
+}
+
+priv fn copy_input(fd: std.os.Fd, name: str, out: OutputState,
+                   mut input: std.bytes.Bytes, mut numbered: std.bytes.Bytes,
+                   mut numbering: Numbering) -> Outcome needs { std.sys.Fs, std.sys.Stdio, LinuxSplice } {
+    let can_sendfile = (std.os.target() is .Linux) && out.file_or_character_device && !numbering.enabled
+    if out.regular_id.is_some() || can_sendfile {
+        if regular_stat(fd) is .Some(stat) {
+            if out.regular_id is .Some(id) {
+                if stat.file_id() is .Some(input_id) {
+                    if id == input_id {
+                        std.sys.Stdio.eprintln("bcat: $name: input file is output file")
+                        return .InputError
+                    }
+                }
+            }
+            if can_sendfile && stat.len >= CHUNK {
+                sendfile_stream(fd)
+            }
+        }
+    }
+
+    if out.pipe && !numbering.enabled {
+        if splice_stream(fd) is .BrokenPipe {
+            let kind = std.sys.io_of(std.os.EPIPE, "").kind
+            std.sys.Stdio.eprintln("bcat: standard output: $kind")
+            return .OutputError
+        }
+    }
+
+    loop {
+        input.clear()
+        let count: u64 = try { std.sys.Fs.read_some(fd, mut input)? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bcat: $name: $kind")
+                return .InputError
+            },
+        }
+        if count == 0 { return .Done }
+        let data: [u8] = input.view_of()
+        if numbering.enabled {
+            number_chunk(data, mut numbered, mut numbering)
+            if !output(numbered.view_of()) { return .OutputError }
+        } else if !output(data) { return .OutputError }
+    }
+}
+
+priv fn copy_path(path: std.path.OsPath, out: OutputState,
+                  mut input: std.bytes.Bytes, mut numbered: std.bytes.Bytes,
+                  mut numbering: Numbering) -> Outcome needs { std.sys.Fs, std.sys.Stdio, LinuxSplice } {
+    if path.is_dash() {
+        let stdin: std.os.Fd = std.os.from_raw(0)
+        let outcome = copy_input(stdin, "standard input", out, mut input, mut numbered, mut numbering)
+        let _ = std.os.into_raw(move stdin)
+        return outcome
+    }
+
+    let name: str = path.display_safe()
+    let file: std.os.Fd = try { std.sys.Fs.open_os(path, .Read)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bcat: $name: $kind")
+            return .InputError
+        },
+    }
+    let outcome = copy_input(file, name, out, mut input, mut numbered, mut numbering)
+    try {
+        std.sys.Fs.close(move file)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(outcome is .OutputError) {
+                std.sys.Stdio.eprintln("bcat: $name: $kind")
+                return .InputError
+            }
+        },
+    }
+    outcome
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, LinuxSplice } {
+    let paths: Vec<std.path.OsPath> = []
+    let options: bool = true
+    let number: bool = false
+    let args = std.os.args_bytes()
+    for raw in args {
+        let data: [u8] = raw.view_of()
+        if options && data.len > 1 && data[0] == 45u8 {
+            if std.bytes.eq(data, "--") {
+                options = false
+            } else if std.bytes.eq(data, "-n") || std.bytes.eq(data, "--number") {
+                number = true
+            } else if std.bytes.eq(data, "--help") {
+                if output("Usage: bcat [-n|--number] [--] [FILE...]\nCopy FILEs to standard output. With no FILE, or when FILE is -, read standard input.\n") {
+                    return 0u8
+                }
+                return 1u8
+            } else {
+                let label: str = std.path.OsPath.from_bytes(data).display_safe()
+                std.sys.Stdio.eprintln("bcat: unrecognized option $label")
+                return 1u8
+            }
+        } else {
+            paths.push(std.path.OsPath.from_bytes(data))
+        }
+    }
+    if paths.is_empty() { paths.push(std.path.OsPath.from_str("-")) }
+
+    let stdout: std.os.Fd = std.os.from_raw(1)
+    let out: OutputState = inspect_output(stdout)
+    let _ = std.os.into_raw(move stdout)
+    let input = std.bytes.Bytes.with_capacity(CHUNK)
+    let numbered = std.bytes.Bytes.new()
+    let numbering = Numbering { enabled: number, line: 1, at_start: true }
+    let status: u8 = 0u8
+    for path in paths {
+        match copy_path(path, out, mut input, mut numbered, mut numbering) {
+            .Done => (),
+            .InputError => status = 1u8,
+            .OutputError => return 1u8,
+        }
+    }
+    status
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, LinuxSplice } { run() }
+}

@@ -1,0 +1,172 @@
+namespace ls
+
+priv extern service Metadata {
+    fn account_name(id: u32, group: u8, mut out: [u8]) -> u64 = "ls_account_name";
+    fn local_stamp(timestamp: i64, recent: u8, mut out: [u8]) -> u64 = "ls_local_stamp";
+    fn link_target(dir: i32, path: std.ffi.CStr, mut out: [u8]) -> i64 fails { std.os.Errno } = "ls_link_target";
+}
+
+priv struct LongRow {
+    name: std.bytes.Bytes,
+    stat: std.sys.CStat,
+}
+
+priv struct AccountNames {
+    users: Map<u32, std.bytes.Bytes>,
+    groups: Map<u32, std.bytes.Bytes>,
+}
+
+priv fn account(mut cache: Map<u32, std.bytes.Bytes>, id: u32, group: u8) -> std.bytes.Bytes
+    needs { Metadata } {
+    if cache.get_cloned(id) is .Some(found) { return found }
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let length = Metadata.account_name(id, group, mut scratch[0u64..1024u64])
+    let name = std.bytes.Bytes.with_capacity(length)
+    if length == 0u64 {
+        name.push_u64(id.to_u64())
+    } else {
+        name.push_bytes(scratch[0u64..length])
+    }
+    cache.insert(id, name.clone())
+    name
+}
+
+priv fn file_mode(mut out: std.bytes.Bytes, mode: u16) {
+    let kind: u8 = match mode & 61440u16 {
+        16384u16 => 'd'
+        40960u16 => 'l'
+        4096u16 => 'p'
+        49152u16 => 's'
+        8192u16 => 'c'
+        24576u16 => 'b'
+        32768u16 => '-'
+        _ => '?'
+    }
+    out.push_byte(kind)
+    for group in 0u64..3u64 {
+        let shift = ((2u64 - group) * 3u64).to_u16()
+        let bits = (mode >> shift) & 7u16
+        out.push_byte(if bits & 4u16 != 0u16 { 'r' } else { '-' })
+        out.push_byte(if bits & 2u16 != 0u16 { 'w' } else { '-' })
+        let executable = bits & 1u16 != 0u16
+        let special = mode & (2048u16 >> group.to_u16()) != 0u16
+        let execute_byte: u8 = if special {
+            if group == 2u64 {
+                if executable { 't' } else { 'T' }
+            } else {
+                if executable { 's' } else { 'S' }
+            }
+        } else {
+            if executable { 'x' } else { '-' }
+        }
+        out.push_byte(execute_byte)
+    }
+}
+
+priv fn spaces(mut out: std.bytes.Bytes, count: u64) {
+    for _space in 0u64..count { out.push_byte(' ') }
+}
+
+priv fn number_width(number: i64) -> u64 {
+    let text: str = ""
+    text.push_i64(number)
+    text.len()
+}
+
+priv fn format_stamp(mut out: std.bytes.Bytes, st: std.sys.CStat, now: std.time.Timestamp)
+    needs { Metadata } {
+    let modified = std.sys.stat_mtime(st)
+    let now_seconds = now.ns / 1000000000i64
+    let recent: u8 = if modified.sec >= now_seconds - 15778476i64 &&
+        (modified.sec < now_seconds ||
+            (modified.sec == now_seconds && modified.nsec <= now.ns % 1000000000i64)) { 1u8 } else { 0u8 }
+    let buffer: [u8; 64] = [0u8; 64]
+    let len = Metadata.local_stamp(modified.sec, recent, mut buffer[0u64..64u64])
+    if len == 0u64 {
+        out.push_i64(modified.sec)
+    } else {
+        out.push_bytes(buffer[0u64..len])
+    }
+}
+
+priv fn append_link(mut out: std.bytes.Bytes, dir: i32, name: std.bytes.Bytes)
+    needs { Metadata } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_bytes(name.view_of())?
+        let target = std.bytes.Bytes.zeroed(256u64)
+        loop {
+            let cap = target.len()
+            let len = Metadata.link_target(dir, path, mut target.slice_mut(0u64, cap))?.to_u64()
+            if len < cap {
+                out.push_str(" -> ")
+                append_name(mut out, target.view_range(0u64, len))
+                return
+            }
+            target.resize(cap * 2u64, 0u8)
+        }
+    }
+}
+
+priv fn long_output(rows: Vec<LongRow>, total: bool, dir: i32) -> (std.bytes.Bytes, u8)
+    needs { Metadata, std.sys.Clock, std.sys.Stdio } {
+    let names = AccountNames { users: Map.new(), groups: Map.new() }
+    let width_user: u64 = 0
+    let width_group: u64 = 0
+    let width_size: u64 = 0
+    let width_links: u64 = 0
+    let blocks: i64 = 0
+    for item in rows {
+        let st = item.stat
+        let user = account(mut names.users, std.sys.stat_uid(st), 0u8)
+        let group = account(mut names.groups, std.sys.stat_gid(st), 1u8)
+        width_user = std.num.max(width_user, user.len())
+        width_group = std.num.max(width_group, group.len())
+        width_size = std.num.max(width_size, number_width(std.sys.stat_size(st)))
+        width_links = std.num.max(width_links, number_width(std.sys.stat_nlink(st).to_i64()))
+        blocks += std.sys.stat_blocks(st)
+    }
+
+    let out = std.bytes.Bytes.new()
+    if total {
+        out.push_str("total ")
+        out.push_i64((blocks + 1i64) / 2i64)
+        out.push_byte('\n')
+    }
+    let now = std.sys.Clock.wall()
+    let status: u8 = 0
+    for item in rows {
+        let st = item.stat
+        let user = account(mut names.users, std.sys.stat_uid(st), 0u8)
+        let group = account(mut names.groups, std.sys.stat_gid(st), 1u8)
+        let size = std.sys.stat_size(st)
+        let links = std.sys.stat_nlink(st)
+        file_mode(mut out, std.sys.stat_mode(st))
+        spaces(mut out, 1u64 + width_links - number_width(links.to_i64()))
+        out.push_u64(links)
+        out.push_byte(' ')
+        out.push_bytes(user.view_of())
+        spaces(mut out, 1u64 + width_user - user.len())
+        out.push_bytes(group.view_of())
+        spaces(mut out, 1u64 + width_group - group.len())
+        spaces(mut out, width_size - number_width(size))
+        out.push_i64(size)
+        out.push_byte(' ')
+        format_stamp(mut out, st, now)
+        out.push_byte(' ')
+        append_name(mut out, item.name.view_of())
+        if is_symlink(st) {
+            try { append_link(mut out, dir, item.name)? } catch {
+                std.os.Errno { code } => {
+                    path_error("ls: cannot read symbolic link", item.name, std.os.Errno { code })
+                    status = if total { 1u8 } else { 2u8 }
+                },
+                std.Malformed { .. } => {
+                    error_text("ls: invalid symbolic link path")
+                    status = if total { 1u8 } else { 2u8 }
+                },
+            }
+        }
+        out.push_byte('\n')
+    }
+    (out, status)
+}

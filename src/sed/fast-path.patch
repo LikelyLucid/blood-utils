@@ -1,0 +1,237 @@
+--- a/apps/bsed/fast/plan.blood
++++ b/apps/bsed/fast/plan.blood
+@@ -187,11 +187,30 @@
+     .Some((sid, rid))
+ }
+ 
++/// Path D: `-n N,Mp;Kq` where K lies inside the print range: the print range is cut at K and
++/// the trailing `q` supplies its exit status (K == M is the common `100,160p;160q` shape).
++priv fn fast_print_quit_plan(prog: Program, quiet: bool) -> Option<FastPlan> {
++    if !quiet || prog.instrs.len() != 2u64 { return .None }
++    let first: Instr = prog.instrs[0]
++    let second: Instr = prog.instrs[1]
++    if first.addr.negated || second.addr.negated || !(first.op is .Print) { return .None }
++    let .Quit { code } = second.op else { return .None }
++    let .Some((start_line, end_line)) = fast_line_range(first.addr.spec, true, true) else { return .None }
++    let kline: u64 = match second.addr.spec {
++        .One { addr: .Line { n } } => n,
++        _ => return .None,
++    }
++    if kline < start_line || kline > end_line { return .None }
++    .Some(.LineSlice { op: .PrintRange, start_line, end_line: kline, quit_code: code, quit_at_end: true })
++}
++
+ /// Path D: one whole-buffer line-number slice. Combined line numbers only hold for one stream, so a
+ /// multi-file `Combined` run without `-s` stays on the VM.
+ priv fn fast_line_slice_plan(prog: Program, cfg: CliConfig) -> Option<FastPlan> {
+-    if prog.instrs.len() != 1u64 || (!(cfg.mode is .Separate) && cfg.files.len() > 1u64) { return .None }
++    if (!(cfg.mode is .Separate) && cfg.files.len() > 1u64) { return .None }
+     let quiet: bool = prog.quiet || cfg.quiet
++    if fast_print_quit_plan(prog, quiet) is .Some(plan) { return .Some(plan) }
++    if prog.instrs.len() != 1u64 { return .None }
+     let ins: Instr = prog.instrs[0]
+     if ins.addr.negated { return .None }
+     let (op, quit_code, allow_range, allow_rel) = match ins.op {
+@@ -201,7 +220,7 @@
+         _ => return .None,
+     }
+     let .Some((start_line, end_line)) = fast_line_range(ins.addr.spec, allow_range, allow_rel) else { return .None }
+-    .Some(.LineSlice { op, start_line, end_line, quit_code })
++    .Some(.LineSlice { op, start_line, end_line, quit_code, quit_at_end: false })
+ }
+ 
+ /// Path B: one unaddressed `y///`.
+--- a/apps/bsed/fast/scan/translit_filter.blood
++++ b/apps/bsed/fast/scan/translit_filter.blood
+@@ -489,14 +489,23 @@
+ // Path D: line-number slices (Np, N,Mp, Nd, N,Md, Nq)
+ // ---------------------------------------------------------------------------
+ 
+-priv fn fast_chunk_line_slice(op: LineSliceOp, start_line: u64, end_line: u64, quit_code: u8, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes) -> bool {
++priv fn fast_chunk_line_slice(op: LineSliceOp, start_line: u64, end_line: u64, quit_code: u8, quit_at_end: bool, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes) -> bool {
+     let lines: u64 = fast_count_lines(data, st.sep)
+     let total_seps: u64 = if data[data.len - 1u64] == st.sep { lines } else { lines - 1u64 }
+     let lo: u64 = st.line_no + 1u64
+     match op {
+         .QuitAt => fast_slice_quit(start_line, quit_code, data, lines, total_seps, mut st, mut stage),
+         .PrintRange => {
+-            fast_slice_print(start_line, end_line, data, lines, total_seps, lo, mut st, mut stage)
++            let reached: bool = fast_slice_print(start_line, end_line, data, lines, total_seps, lo, mut st, mut stage)
++            if reached && quit_at_end {
++                // `q` settles a missing final separator owed by the pattern space just printed.
++                if st.pend {
++                    stage.push_byte(st.sep)
++                    st.pend = false
++                }
++                st.quit = .Some(quit_code)
++                st.stop = true
++            }
+             false
+         },
+         .DeleteRange => fast_slice_delete(start_line, end_line, data, lines, lo, mut st, mut stage),
+@@ -545,28 +554,29 @@
+     false
+ }
+ 
+-/// `-n Np` / `-n N,Mp`: emit lines N..M and stop reading once line M is past.
+-priv fn fast_slice_print(start_line: u64, end_line: u64, data: [u8], lines: u64, total_seps: u64, lo: u64, mut st: FastRun, mut stage: std.bytes.Bytes) {
++/// `-n Np` / `-n N,Mp`: emit lines N..M and stop reading once line M is past. Answers whether
++/// line M itself was reached (so a trailing `q` at M can take effect).
++priv fn fast_slice_print(start_line: u64, end_line: u64, data: [u8], lines: u64, total_seps: u64, lo: u64, mut st: FastRun, mut stage: std.bytes.Bytes) -> bool {
+     let sep: u8 = st.sep
+     if end_line < lo {
+         st.stop = true
+-        return
++        return false
+     }
+     let hi: u64 = lo + lines - 1u64
+     if start_line > hi {
+         st.line_no += lines
+-        return
++        return false
+     }
+     let skip: u64 = if start_line > lo { start_line - lo } else { 0u64 }
+     if skip > total_seps {
+         st.line_no += lines
+-        return
++        return false
+     }
+     let (off1, f1) = fast_find_nth_sep_scan(data, skip, sep)
+     let first: u64 = lo + skip
+     if end_line < first {
+         st.line_no += lines
+-        return
++        return false
+     }
+     let want2: u64 = end_line - first + 1u64
+     let rem_seps: u64 = total_seps - f1
+@@ -574,10 +584,13 @@
+         let (off2, _) = fast_find_nth_sep_scan(data[off1..data.len], want2, sep)
+         fast_emit_span(mut stage, mut st, data[off1..off1 + off2])
+         st.stop = true
+-    } else {
+-        fast_emit_span(mut stage, mut st, data[off1..data.len])
+-    }
++        st.line_no += lines
++        return true
++    }
++    fast_emit_span(mut stage, mut st, data[off1..data.len])
+     st.line_no += lines
++    // The chunk ends before line M is complete unless this is an unchomped final line of the input.
++    end_line == hi && data.len > 0u64 && data[data.len - 1u64] != sep
+ }
+ 
+ /// `Nd` / `N,Md`: keep lines before N and after M, drop the rest.
+--- a/apps/bsed/fast.blood
++++ b/apps/bsed/fast.blood
+@@ -357,7 +357,7 @@
+         .GlobalLiteralChain => fast_chunk_literal_chain(prog, data, mut st, mut stage, mut buf_a, mut buf_b, mut slab),
+         .WholeTranslit { lut_id, shift } => if fast_chunk_translit(prog, lut_id, shift, data, mut st, mut stage) { .Passthrough } else { .Stage },
+         .LineFilter { re, action } => if fast_chunk_line_filter(prog, re, action, data, mut st, mut stage, mut scratch)? { .Passthrough } else { .Stage },
+-        .LineSlice { op, start_line, end_line, quit_code } => if fast_chunk_line_slice(op, start_line, end_line, quit_code, data, mut st, mut stage) { .Passthrough } else { .Stage },
++        .LineSlice { op, start_line, end_line, quit_code, quit_at_end } => if fast_chunk_line_slice(op, start_line, end_line, quit_code, quit_at_end, data, mut st, mut stage) { .Passthrough } else { .Stage },
+         .SingleRegexSubst { subst_id } => fast_chunk_single_subst(prog, subst_id, data, mut st, mut stage, mut buf_a, mut slab, mut scratch)?,
+         .AddressedSingleSubst { subst_id, addr_re, negated } => if fast_chunk_addressed_subst(prog, subst_id, addr_re, negated, data, mut st, mut stage, mut buf_a, mut scratch)? { .Passthrough } else { .Stage },
+         .LinearPipeline => fast_chunk_pipeline(prog, data, mut st, mut stage, mut buf_a, mut buf_b, mut slab, mut scratch)?,
+--- a/apps/bsed/io.blood
++++ b/apps/bsed/io.blood
+@@ -150,12 +150,13 @@
+     broken_pipe: bool,
+ }
+ 
+-/// A buffered writer on standard output.
++/// A buffered writer on standard output. The buffer starts empty and only allocates when small
++/// writes actually need staging; direct writes and large blocks bypass it.
+ pub fn OutWriter.stdout(buffering: Buffering) -> OutWriter {
+     OutWriter {
+         sink: .Stdout,
+         fd_slot: Vec.new_linear<std.os.Fd>(),
+-        buf: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
++        buf: std.bytes.Bytes.new(),
+         unbuffered: buffering is .Unbuffered,
+         broken_pipe: false,
+     }
+@@ -168,7 +169,7 @@
+     OutWriter {
+         sink: .File,
+         fd_slot: move slot,
+-        buf: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
++        buf: std.bytes.Bytes.new(),
+         unbuffered: buffering is .Unbuffered,
+         broken_pipe: false,
+     }
+@@ -499,19 +500,25 @@
+ // ChunkSource
+ // ---------------------------------------------------------------------------
+ 
++/// First read capacity of a fresh `ChunkSource`: small inputs avoid allocating the full
++/// `IO_BUF_CAP`, and once at least this many bytes have arrived the buffer grows to `IO_BUF_CAP`.
++priv const FAST_SRC_FIRST_CAP: u64 = 8192u64;
++
+ /// Where a whole-buffer scan gets its bytes: standard input (`fd_slot` empty) or an opened file
+-/// (`fd_slot` holding its `std.os.Fd`), streamed through one `IO_BUF_CAP` buffer so peak RSS stays
++/// (`fd_slot` holding its `std.os.Fd`), streamed through one reusable buffer so peak RSS stays
+ /// at a couple of buffers regardless of input size.
+ pub struct ChunkSource {
+     fd_slot: Vec<std.os.Fd>,
+     buf: std.bytes.Bytes,
++    read_total: u64,
+ }
+ 
+ /// Standard input as a streaming source.
+ pub fn ChunkSource.open_stdin() -> ChunkSource {
+     ChunkSource {
+         fd_slot: Vec.new_linear<std.os.Fd>(),
+-        buf: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
++        buf: std.bytes.Bytes.with_capacity(FAST_SRC_FIRST_CAP),
++        read_total: 0u64,
+     }
+ }
+ 
+@@ -524,14 +531,19 @@
+     slot.push_linear(move fd)
+     ChunkSource {
+         fd_slot: move slot,
+-        buf: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
++        buf: std.bytes.Bytes.with_capacity(FAST_SRC_FIRST_CAP),
++        read_total: 0u64,
+     }
+ }
+ 
+ /// Appends one chunk read onto `s.buf` through `std.sys.Stdio` or `std.sys.Fs`; `0` is EOF.
+ pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+-    s.buf.reserve(IO_BUF_CAP)
+-    try {
++    let target: u64 = if s.buf.cap() >= IO_BUF_CAP || s.read_total >= FAST_SRC_FIRST_CAP { IO_BUF_CAP } else { FAST_SRC_FIRST_CAP }
++    if s.buf.len() >= target || s.buf.cap() < target {
++        let spare: u64 = if s.buf.len() < target { target - s.buf.len() } else { IO_BUF_CAP }
++        s.buf.reserve(spare)
++    }
++    let got: u64 = try {
+         if s.fd_slot.is_empty_linear() {
+             std.sys.Stdio.read_in(mut s.buf)?
+         } else {
+@@ -541,6 +553,8 @@
+     } catch {
+         std.sys.IoError { kind, .. } => fail make_error_code("read error: ${kind.message()}", 4u8),
+     }
++    s.read_total += got
++    got
+ }
+ 
+ /// Releases any descriptor this source owns, ignoring cleanup errors.
+--- a/apps/bsed/types.blood
++++ b/apps/bsed/types.blood
+@@ -303,8 +303,10 @@
+     WholeTranslit { lut_id: LutId, shift: Option<FastShift> },
+     /// Fast Path C: whole-buffer /pat/d or -n /pat/p line filtering.
+     LineFilter { re: RegexId, action: FilterAction },
+-    /// Fast Path D: whole-buffer line-number slice (N,Mp / N,Md / Nq).
+-    LineSlice { op: LineSliceOp, start_line: u64, end_line: u64, quit_code: u8 },
++    /// Fast Path D: whole-buffer line-number slice (N,Mp / N,Md / Nq / N,Mp;Kq).
++    /// `quit_at_end` is set for the two-command form whose trailing `q` exits when the
++    /// effective end line is reached, with `quit_code` as its status.
++    LineSlice { op: LineSliceOp, start_line: u64, end_line: u64, quit_code: u8, quit_at_end: bool },
+     /// Fast Path E1: single unaddressed global regex substitution.
+     SingleRegexSubst { subst_id: SubstId },
+     /// Fast Path E3: single regex-addressed substitution (`/re/s/.../` or `/re/!s/.../`).

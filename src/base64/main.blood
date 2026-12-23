@@ -1,0 +1,400 @@
+namespace base64
+
+priv struct Options {
+    decode: bool = false
+    ignore_garbage: bool = false
+    wrap: u64 = 76u64
+    file: Option<str> = .None
+    help: bool = false
+    version: bool = false
+}
+
+priv enum ArgsError {
+    Unknown { arg: str },
+    MissingWrap,
+    BadWrap { arg: str },
+    ExtraOperand { arg: str },
+}
+
+priv fn wrap_width(text: str) -> u64 fails { ArgsError } {
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        let byte: u8 = text.byte(pos)
+        if byte != 32u8 && (byte < 9u8 || byte > 13u8) {
+            break
+        }
+        pos += 1u64
+    }
+    let negative: bool = pos < text.len() && text.byte(pos) == 45u8
+    if pos < text.len() && (text.byte(pos) == 43u8 || negative) {
+        pos += 1u64
+    }
+    if pos == text.len() {
+        fail ArgsError.BadWrap { arg: text.clone() }
+    }
+    let width: u64 = 0u64
+    let overflow: bool = false
+    while pos < text.len() {
+        let byte: u8 = text.byte(pos)
+        if byte < 48u8 || byte > 57u8 {
+            fail ArgsError.BadWrap { arg: text.clone() }
+        }
+        let digit: u64 = (byte - 48u8).to_u64()
+        if width > (std.u64.MAX - digit) / 10u64 {
+            overflow = true
+        }
+        if !overflow {
+            width = width * 10u64 + digit
+        }
+        pos += 1u64
+    }
+    if negative && (width != 0u64 || overflow) {
+        fail ArgsError.BadWrap { arg: text.clone() }
+    }
+    if overflow { 0u64 } else { width }
+}
+
+priv fn parse(args: [str]) -> Options fails { ArgsError } {
+    let opts: Options = Options {}
+    let positional: bool = false
+    let i: u64 = 0u64
+    while i < args.len {
+        let arg = args[i]
+        i += 1u64
+        if !positional && arg == "--" {
+            positional = true
+        } else if !positional && arg.starts_with("--") {
+            if arg == "--help" {
+                opts.help = true
+                return opts
+            }
+            if arg == "--version" {
+                opts.version = true
+                return opts
+            }
+            if arg == "--decode" {
+                opts.decode = true
+            } else if arg == "--ignore-garbage" {
+                opts.ignore_garbage = true
+            } else if arg.starts_with("--wrap=") {
+                opts.wrap = wrap_width(arg[7u64..arg.len()].clone())?
+            } else if arg == "--wrap" {
+                if i == args.len {
+                    fail ArgsError.MissingWrap
+                }
+                opts.wrap = wrap_width(args[i])?
+                i += 1u64
+            } else {
+                fail ArgsError.Unknown { arg: arg.clone() }
+            }
+        } else if !positional && arg.len() > 1u64 && arg.starts_with("-") {
+            let j: u64 = 1u64
+            while j < arg.len() {
+                let flag: u8 = arg.byte(j)
+                j += 1u64
+                if flag == 100u8 {
+                    opts.decode = true
+                } else if flag == 105u8 {
+                    opts.ignore_garbage = true
+                } else if flag == 119u8 {
+                    if j < arg.len() {
+                        opts.wrap = wrap_width(arg[j..arg.len()].clone())?
+                    } else {
+                        if i == args.len {
+                            fail ArgsError.MissingWrap
+                        }
+                        opts.wrap = wrap_width(args[i])?
+                        i += 1u64
+                    }
+                    break
+                } else {
+                    fail ArgsError.Unknown { arg: arg.clone() }
+                }
+            }
+        } else {
+            if opts.file.is_some() {
+                fail ArgsError.ExtraOperand { arg: arg.clone() }
+            }
+            opts.file = .Some(arg.clone())
+        }
+    }
+    opts
+}
+
+priv fn read_input(file: str, mut data: std.bytes.Bytes) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if file == "-" {
+        while std.sys.Stdio.read_in(mut data)? > 0u64 {}
+    } else {
+        std.sys.Fs.read_into(file, mut data)?
+    }
+}
+
+// A full block ends both on a three-byte boundary and at a default line break.
+priv const ENCODE_BLOCK: u64 = 14592u64
+
+priv fn write_encoded(data: [u8], wrap: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if (wrap != 0u64 && wrap != 76u64) || data.len <= ENCODE_BLOCK {
+        write_encoded_buffered(data, wrap)?
+        return
+    }
+
+    let encoded: std.bytes.Bytes = std.bytes.Bytes.new()
+    encoded.resize(ENCODE_BLOCK / 3u64 * 4u64, 0u8)
+    let output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ENCODE_BLOCK / 57u64 * 77u64)
+    let start: u64 = 0u64
+    while start < data.len {
+        let end: u64 = start + std.num.min(ENCODE_BLOCK, data.len - start)
+        let target: [u8] = encoded.slice_mut(0u64, ENCODE_BLOCK / 3u64 * 4u64)
+        let size: u64 = std.enc.base64_encode_into(data[start..end], std.enc.Base64.Standard, mut target)
+        if wrap == 0u64 {
+            std.sys.Stdio.write_out(encoded.view_of()[0u64..size])?
+        } else {
+            output.clear()
+            append_wrapped(encoded.view_of()[0u64..size], wrap, mut output)
+            std.sys.Stdio.write_out(output.view_of())?
+        }
+        start = end
+    }
+}
+
+priv fn append_wrapped(bytes: [u8], wrap: u64, mut output: std.bytes.Bytes) {
+    let start: u64 = 0u64
+    while start < bytes.len {
+        let end: u64 = start + std.num.min(wrap, bytes.len - start)
+        output.push_bytes(bytes[start..end])
+        output.push_byte(10u8)
+        start = end
+    }
+}
+
+priv fn write_encoded_buffered(data: [u8], wrap: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let encoded: str = std.enc.base64_str(data, std.enc.Base64.Standard)
+    let bytes: [u8] = encoded
+    if wrap == 0u64 || bytes.len == 0u64 {
+        std.sys.Stdio.write_out(bytes)?
+        return
+    }
+    let output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len + (bytes.len - 1u64) / wrap + 1u64)
+    append_wrapped(bytes, wrap, mut output)
+    std.sys.Stdio.write_out(output.view_of())?
+}
+
+priv fn sextet(byte: u8) -> u8 {
+    if byte >= 65u8 && byte <= 90u8 {
+        return byte - 65u8
+    }
+    if byte >= 97u8 && byte <= 122u8 {
+        return byte - 97u8 + 26u8
+    }
+    if byte >= 48u8 && byte <= 57u8 {
+        return byte - 48u8 + 52u8
+    }
+    if byte == 43u8 { 62u8 } else if byte == 47u8 { 63u8 } else { 255u8 }
+}
+
+// GNU emits each complete byte even if a later byte invalidates the group.
+priv fn decode_groups(data: [u8], ignore_garbage: bool, mut out: std.bytes.Bytes) -> bool {
+    let count: u8 = 0u8
+    let tail: u8 = 0u8
+    let need_second_pad: bool = false
+    for byte in data {
+        if byte == 10u8 {
+            continue
+        }
+        let value: u8 = sextet(byte)
+        if value == 255u8 && byte != 61u8 {
+            if ignore_garbage {
+                continue
+            }
+            return false
+        }
+        if need_second_pad {
+            if byte != 61u8 {
+                return false
+            }
+            need_second_pad = false
+            count = 0u8
+        } else if byte == 61u8 {
+            if tail != 0u8 || count < 2u8 {
+                return false
+            }
+            if count == 2u8 {
+                need_second_pad = true
+            } else {
+                count = 0u8
+            }
+        } else {
+            if count == 0u8 {
+                tail = value
+            } else if count == 1u8 {
+                out.push_byte(tail * 4u8 + value / 16u8)
+                tail = value % 16u8
+            } else if count == 2u8 {
+                out.push_byte(tail * 16u8 + value / 4u8)
+                tail = value % 4u8
+            } else {
+                out.push_byte(tail * 64u8 + value)
+                tail = 0u8
+            }
+            count = (count + 1u8) % 4u8
+        }
+    }
+    !need_second_pad && count != 1u8 && tail == 0u8
+}
+
+// Complete quartets reset the scalar state, so a rejected block can be
+// replayed from its first input byte without losing any partial output.
+priv const DECODE_BLOCK: u64 = 16384u64
+
+priv fn write_decoded_fallback(data: [u8], ignore_garbage: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len / 4u64 * 3u64 + 2u64)
+    let valid: bool = decode_groups(data, ignore_garbage, mut output)
+    std.sys.Stdio.write_out(output.view_of())?
+    valid
+}
+
+priv fn write_wrapped_decoded(data: [u8], newline: u64, ignore_garbage: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let compact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DECODE_BLOCK)
+    let output: std.bytes.Bytes = std.bytes.Bytes.new()
+    output.resize(DECODE_BLOCK / 4u64 * 3u64, 0u8)
+
+    let block_start: u64 = 0u64
+    let pos: u64 = 0u64
+    let line_end: u64 = newline
+    while pos < data.len {
+        let take: u64 = std.num.min(line_end - pos, DECODE_BLOCK - compact.len())
+        compact.push_bytes(data[pos..pos + take])
+        pos += take
+        if pos == line_end && pos < data.len {
+            pos += 1u64
+            line_end = std.bytes.find_byte(data, pos, data.len, 10u8)
+        }
+        if compact.len() == DECODE_BLOCK || pos == data.len {
+            let written: u64 = try {
+                let target: [u8] = output.slice_mut(0u64, DECODE_BLOCK / 4u64 * 3u64)
+                std.enc.base64_decode_into(compact.view_of(), std.enc.Base64.Standard, mut target)?
+            } catch {
+                std.Malformed { .. } => return write_decoded_fallback(data[block_start..data.len], ignore_garbage)?,
+            }
+            std.sys.Stdio.write_out(output.view_of()[0u64..written])?
+            compact.clear()
+            block_start = pos
+        }
+    }
+    true
+}
+
+priv fn write_decoded(data: [u8], ignore_garbage: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let newline: u64 = std.bytes.find_byte(data, 0u64, data.len, 10u8)
+    if newline < data.len && data.len > DECODE_BLOCK {
+        return write_wrapped_decoded(data, newline, ignore_garbage)?
+    }
+
+    let fast: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(data, std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if fast is .Some(decoded) {
+        std.sys.Stdio.write_out(decoded.view_of())?
+        return true
+    }
+    write_decoded_fallback(data, ignore_garbage)?
+}
+
+// Convert full groups while the source block is still in cache. Keep the
+// encoded blocks until EOF so a read error still produces no stdout.
+priv fn encode_stdin() -> Vec<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let block_size: u64 = 3u64 * 65536u64
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(block_size)
+    let blocks: Vec<str> = []
+    while true {
+        let remaining: u64 = block_size - input.len()
+        if std.sys.Stdio.read_in_max(mut input, remaining)? == 0u64 {
+            if !input.is_empty() {
+                blocks.push(std.enc.base64_str(input.view_of(), std.enc.Base64.Standard))
+            }
+            return blocks
+        }
+        if input.len() == block_size {
+            blocks.push(std.enc.base64_str(input.view_of(), std.enc.Base64.Standard))
+            input.clear()
+        }
+    }
+    blocks
+}
+
+priv fn run(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if opts.help {
+        std.sys.Stdio.write_out(std.bytes.of_str("Usage: base64 [OPTION]... [FILE]\nEncode or decode FILE, or standard input, to standard output.\n  -d, --decode          decode data\n  -i, --ignore-garbage  ignore non-alphabet bytes when decoding\n  -w, --wrap=COLS       wrap after COLS characters (default 76, 0 disables)\n      --help            display this help\n      --version         display version\n"))?
+        return 0u8
+    }
+    if opts.version {
+        std.sys.Stdio.write_out(std.bytes.of_str("base64 (Blood CLI prototype) 0.1.0\n"))?
+        return 0u8
+    }
+    let file: str = match opts.file { .Some(path) => path.clone(), .None => "-" }
+    if file == "-" && !opts.decode && opts.wrap == 0u64 {
+        let blocks: Vec<str> = try {
+            encode_stdin()?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("base64: cannot read $file")
+                return 1u8
+            }
+        }
+        for block in blocks.view_of() {
+            std.sys.Stdio.write_out(block)?
+        }
+        return 0u8
+    }
+    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        read_input(file, mut input)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("base64: cannot read $file")
+            return 1u8
+        }
+    }
+    if opts.decode {
+        if !write_decoded(input.view_of(), opts.ignore_garbage)? {
+            std.sys.Stdio.eprintln("base64: invalid input")
+            return 1u8
+        }
+    } else {
+        write_encoded(input.view_of(), opts.wrap)?
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args: Vec<str> = std.os.args()
+            let opts: Options = parse(args.view_of())?
+            run(opts)?
+        } catch {
+            ArgsError.Unknown { arg } => {
+                std.sys.Stdio.eprintln("base64: unrecognized option '$arg'")
+                1u8
+            }
+            ArgsError.MissingWrap => {
+                std.sys.Stdio.eprintln("base64: option requires a wrap size")
+                1u8
+            }
+            ArgsError.BadWrap { arg } => {
+                std.sys.Stdio.eprintln("base64: invalid wrap size: '$arg'")
+                1u8
+            }
+            ArgsError.ExtraOperand { arg } => {
+                std.sys.Stdio.eprintln("base64: extra operand '$arg'")
+                1u8
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("base64: write error")
+                1u8
+            }
+        }
+    }
+}

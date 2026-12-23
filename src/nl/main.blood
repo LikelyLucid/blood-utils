@@ -1,0 +1,387 @@
+namespace nl
+
+priv struct Config {
+    header: u8 = 'n',
+    body: u8 = 't',
+    footer: u8 = 'n',
+    delimiter: str = "\\:",
+    increment: i64 = 1i64,
+    start: i64 = 1i64,
+    blank_group: u64 = 1u64,
+    width: u64 = 6u64,
+    separator: str = "\t",
+    format: u8 = 'r',
+    no_renumber: bool = false,
+}
+
+@derive(Copy)
+priv struct State {
+    style: u8,
+    number: i64,
+    blanks: u64 = 0u64,
+    overflowed: bool = false,
+}
+
+priv fn long_option(name: str) -> u8 {
+    let names: Vec<str> = [
+        "body-numbering", "section-delimiter", "footer-numbering", "header-numbering",
+        "line-increment", "join-blank-lines", "number-format", "no-renumber",
+        "number-separator", "starting-line-number", "number-width", "help", "version",
+    ]
+    let codes: str = "bdfhilnpsvwHV"
+    let found: u8 = 0u8
+    for i in 0u64..names.len() {
+        if names[i] == name { return codes.byte(i) }
+        if !name.is_empty() && names[i].starts_with(name) {
+            if found != 0u8 { return 0u8 }
+            found = codes.byte(i)
+        }
+    }
+    found
+}
+
+priv fn usage_error(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("nl: $message\nTry 'nl --help' for more information.")
+}
+
+priv fn short_name(code: u8) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(code)
+    bytes.to_str() ?? "?"
+}
+
+priv fn apply_option(mut config: Config, code: u8, value: str) -> bool needs { std.sys.Stdio } {
+    match code {
+        'b' | 'f' | 'h' => {
+            let section: str = if code == 'b' { "body" } else if code == 'f' { "footer" } else { "header" }
+            if !value.starts_with("a") && !value.starts_with("n") && !value.starts_with("t") {
+                if value.starts_with("p") {
+                    std.sys.Stdio.eprintln("nl: basic regular expression numbering is unsupported")
+                } else {
+                    usage_error("invalid $section numbering style: '$value'")
+                }
+                return false
+            }
+            let style = value.byte(0u64)
+            if code == 'b' { config.body = style }
+            else if code == 'f' { config.footer = style }
+            else { config.header = style }
+        }
+        'd' => {
+            config.delimiter = value.clone()
+            if value.len() == 1u64 { config.delimiter.push(":") }
+        }
+        'i' | 'v' | 'w' | 'l' => {
+            let label: str = if code == 'i' { "line number increment" }
+                else if code == 'v' { "starting line number" }
+                else if code == 'w' { "line number field width" }
+                else { "logical page blank line count" }
+            let parsed: Option<i64> = try {
+                .Some(std.num.parse_i64(value.trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            let .Some(number) = parsed else {
+                std.sys.Stdio.eprintln("nl: invalid $label: '$value'")
+                return false
+            }
+            if (code == 'w' && (number < 1i64 || number > 2147483647i64))
+                || (code == 'l' && number < 0i64) {
+                std.sys.Stdio.eprintln("nl: invalid $label: '$value': Numerical result out of range")
+                return false
+            }
+            if code == 'i' { config.increment = number }
+            else if code == 'v' { config.start = number }
+            else if code == 'w' { config.width = number.to_u64() }
+            else { config.blank_group = std.num.max(1i64, number).to_u64() }
+        }
+        'n' => {
+            if value != "ln" && value != "rn" && value != "rz" {
+                usage_error("invalid line numbering format: '$value'")
+                return false
+            }
+            config.format = if value == "rz" { 'z' } else { value.byte(0u64) }
+        }
+        's' => { config.separator = value.clone() }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn fill(mut out: std.bytes.Bytes, byte: u8, count: u64) {
+    for _ in 0u64..count {
+        out.push_byte(byte)
+    }
+}
+
+priv fn prefix(mut out: std.bytes.Bytes, config: Config, number: i64) {
+    let length = std.text.i64_len(number)
+    let padding: u64 = if config.width > length { config.width - length } else { 0u64 }
+    if config.format == 'l' {
+        out.push_i64(number)
+        fill(mut out, ' ', padding)
+    } else if config.format == 'z' && number < 0i64 && padding > 0u64 {
+        out.push_byte('-')
+        fill(mut out, '0', padding)
+        out.push_u64((-1i64 - number).to_u64() + 1u64)
+    } else {
+        fill(mut out, if config.format == 'z' { '0' } else { ' ' }, padding)
+        out.push_i64(number)
+    }
+    out.push_str(config.separator)
+}
+
+priv fn section(line: [u8], marker: [u8]) -> u64 {
+    if marker.len == 0u64 || line.len > 3u64 * marker.len || line.len % marker.len != 0u64 {
+        return 0u64
+    }
+    let count = line.len / marker.len
+    for i in 0u64..count {
+        if !std.bytes.eq(line[i * marker.len..(i + 1u64) * marker.len], marker) {
+            return 0u64
+        }
+    }
+    count
+}
+
+priv fn emit_line(line: [u8], marker: [u8], config: Config, mut state: State, mut out: std.bytes.Bytes) -> bool {
+    let page = section(line, marker)
+    if page != 0u64 {
+        state.style = if page == 3u64 { config.header }
+            else if page == 2u64 { config.body }
+            else { config.footer }
+        if !config.no_renumber {
+            state.number = config.start
+            state.overflowed = false
+        }
+        out.push_byte('\n')
+        return true
+    }
+    if line.len != 0u64 {
+        state.blanks = 0u64
+    } else if state.style == 'a' {
+        state.blanks += 1u64
+    }
+    let numbered = match state.style {
+        'a' => line.len != 0u64 || state.blanks >= config.blank_group,
+        't' => line.len != 0u64,
+        _ => false,
+    }
+    if numbered {
+        if state.overflowed { return false }
+        state.blanks = 0u64
+        prefix(mut out, config, state.number)
+        let step = config.increment
+        if (step > 0i64 && state.number > std.i64.MAX - step)
+            || (step < 0i64 && state.number < std.i64.MIN - step) {
+            state.overflowed = true
+        } else {
+            state.number += step
+        }
+    } else {
+        fill(mut out, ' ', config.width + config.separator.len())
+    }
+    out.push_bytes(line)
+    out.push_byte('\n')
+    true
+}
+
+priv fn flush(mut out: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() > 0u64 {
+        std.sys.Stdio.write_out(out.view_of())?
+        out.clear()
+    }
+}
+
+priv fn process(fd: Option<view std.os.Fd>, config: Config, mut state: State) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let marker = std.bytes.of_str(config.delimiter)
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    let input = std.bytes.Bytes.with_capacity(65536u64)
+    let pending = std.bytes.Bytes.new()
+    loop {
+        input.clear()
+        let count = try {
+            if fd is .Some(file) {
+                std.sys.Fs.read_some(file, mut input)?
+            } else {
+                std.sys.Stdio.read_in(mut input)?
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                flush(mut out)?
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        if count == 0u64 { break }
+        let data = input.view_of()
+        let start: u64 = 0u64
+        while start < count {
+            let end = std.bytes.find_byte(data, start, count, '\n')
+            let piece = data[start..end]
+            if end == count {
+                pending.push_bytes(piece)
+                break
+            }
+            let ok = if pending.is_empty() {
+                emit_line(piece, marker, config, mut state, mut out)
+            } else {
+                pending.push_bytes(piece)
+                let emitted = emit_line(pending.view_of(), marker, config, mut state, mut out)
+                pending.clear()
+                emitted
+            }
+            if !ok {
+                flush(mut out)?
+                return false
+            }
+            if out.len() >= 65536u64 { flush(mut out)? }
+            start = end + 1u64
+        }
+    }
+    let ok = pending.is_empty() || emit_line(pending.view_of(), marker, config, mut state, mut out)
+    flush(mut out)?
+    ok
+}
+
+priv fn operand(path: str, config: Config, mut state: State) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path == "-" {
+        return process(.None, config, mut state)?
+    }
+    let file = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close(move file) ?? () }
+    process(.Some(file), config, mut state)?
+}
+
+priv fn run(config: Config, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let status: u8 = 0u8
+    let state = State { style: config.body, number: config.start }
+    for path in paths {
+        let ok = try {
+            operand(path, config, mut state)?
+        } catch {
+            std.sys.IoError { kind, path: error_path } => {
+                let message = kind.message()
+                if error_path == "<stdout>" {
+                    std.sys.Stdio.eprintln("nl: write error: $message")
+                    return 1u8
+                }
+                std.sys.Stdio.eprintln("nl: $path: $message")
+                status = 1u8
+                continue
+            }
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("nl: line number overflow")
+            return 1u8
+        }
+    }
+    status
+}
+
+priv fn arguments(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let config = Config {}
+    let paths: Vec<str> = []
+    let index: u64 = 0u64
+    let options = true
+    while index < args.len() {
+        let arg = args[index]
+        index += 1u64
+        if !options || arg == "-" || !arg.starts_with("-") {
+            paths.push(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            options = false
+            continue
+        }
+        let long = arg.starts_with("--")
+        let cursor: u64 = 1u64
+        while cursor < arg.len() {
+            let code: u8 = 0u8
+            let attached: Option<str> = .None
+            if long {
+                let split = arg.find_from("=", 2u64) ?? arg.len()
+                code = long_option(arg[2u64..split])
+                if split < arg.len() {
+                    attached = .Some(arg[split + 1u64..arg.len()].clone())
+                }
+                cursor = arg.len()
+            } else {
+                code = arg.byte(cursor)
+                cursor += 1u64
+            }
+            if code == 'p' || (long && (code == 'H' || code == 'V')) {
+                if attached.is_some() {
+                    usage_error("option '$arg' does not allow an argument")
+                    return 1u8
+                }
+                if code == 'p' {
+                    config.no_renumber = true
+                    continue
+                }
+                if code == 'H' {
+                    let help = "Usage: nl [OPTION]... [FILE]...\nNumber lines in FILE or standard input.\n"
+                    help.push("  -b STYLE  body numbering (a, t, n)\n  -h STYLE  header numbering\n  -f STYLE  footer numbering\n")
+                    help.push("  -w NUMBER  width\n  -v NUMBER  starting number\n  -i NUMBER  increment\n")
+                    help.push("  -l NUMBER  blank lines per group\n  -n FORMAT  ln, rn, or rz\n")
+                    help.push("  -s STRING  separator\n  -d STRING  section delimiter\n  -p  keep numbering across sections\n")
+                    std.sys.Stdio.write_out(std.bytes.of_str(help))?
+                } else {
+                    std.sys.Stdio.write_out(std.bytes.of_str("nl (Blood implementation) 0.1\n"))?
+                }
+                return 0u8
+            }
+            let recognized = code == 'b' || code == 'd' || code == 'f' || code == 'h'
+                || code == 'i' || code == 'l' || code == 'n' || code == 's'
+                || code == 'v' || code == 'w'
+            if !recognized {
+                if long {
+                    usage_error("unrecognized option '$arg'")
+                } else {
+                    let name = short_name(code)
+                    usage_error("invalid option -- '$name'")
+                }
+                return 1u8
+            }
+            if !long && cursor < arg.len() {
+                attached = .Some(arg[cursor..arg.len()].clone())
+                cursor = arg.len()
+            }
+            let value: str = if attached is .Some(text) {
+                text
+            } else if index < args.len() {
+                let text = args[index].clone()
+                index += 1u64
+                text
+            } else {
+                let name = short_name(code)
+                if long {
+                    usage_error("option '$arg' requires an argument")
+                } else {
+                    usage_error("option requires an argument -- '$name'")
+                }
+                return 1u8
+            }
+            if !apply_option(mut config, code, value) { return 1u8 }
+        }
+    }
+    if paths.len() == 0u64 { paths.push("-") }
+    run(config, paths)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            arguments(std.os.args())?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let message = kind.message()
+                std.sys.Stdio.eprintln("nl: write error: $message")
+                1u8
+            }
+        }
+    }
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "head_kernel_bench"
+    src: "."
+}

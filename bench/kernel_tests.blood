@@ -1,0 +1,235 @@
+/// Lightweight correctness checks for the extracted head line-prefix kernel.
+/// Each test compares the kernel's emitted bytes and final descriptor cursor
+/// against a byte-wise reference of `prefix` (src/head/main.blood).
+namespace head_kernel_bench;
+
+priv fn line_options(count: u64) -> Options {
+    Options {
+        count,
+        bytes: false,
+        omit_last: false,
+        separator: '\n',
+        headers: Headers.Never,
+    }
+}
+
+priv fn byte_options(count: u64) -> Options {
+    Options {
+        count,
+        bytes: true,
+        omit_last: false,
+        separator: '\n',
+        headers: Headers.Never,
+    }
+}
+
+/// Byte-wise oracle for the observable result of seekable `prefix`:
+/// line mode emits through the Nth separator (or all input when fewer exist)
+/// and leaves the cursor at that offset; bytes mode emits min(count, len).
+priv fn reference_end(data: [u8], options: Options) -> u64 {
+    if options.bytes {
+        return std.num.min(data.len, options.count)
+    }
+    if options.count == 0u64 || data.len == 0u64 {
+        return 0u64
+    }
+    let remaining = options.count
+    let i: u64 = 0u64
+    while i < data.len {
+        if data[i] == options.separator {
+            remaining -= 1u64
+            if remaining == 0u64 {
+                return i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    data.len
+}
+
+priv fn run_prefix_once(
+    mut input: MemoryInput,
+    options: Options,
+    mut buffer: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    input.pos = 0u64
+    out.clear()
+    prefix_memory(mut input, options, mut buffer, mut out)
+    input.pos
+}
+
+priv fn check_input(mut input: MemoryInput, options: Options, expected_end: u64) {
+    let out = std.bytes.Bytes.with_capacity(input.bytes.len() + 1u64)
+    let buffer: [u8; 65536] = [0u8; 65536]
+    let end = run_prefix_once(mut input, options, mut buffer, mut out)
+    assert end == expected_end
+    assert out.len() == expected_end
+    let data: [u8] = input.bytes.view_of()
+    assert std.bytes.eq(out.view_of(), data[0u64..expected_end])
+    assert prefix_checksum(out.view_of(), end) == prefix_checksum(data[0u64..expected_end], expected_end)
+}
+
+priv fn make_mixed_fixture() -> Vec<u8> {
+    let lens: Vec<u64> = [1u64, 2u64, 3u64, 5u64, 16u64, 31u64, 32u64, 63u64, 64u64, 65u64, 127u64, 200u64]
+    let data = Vec.with_capacity<u8>(80000u64)
+    let line: u64 = 0u64
+    while data.len() < 70000u64 {
+        let len = lens[line % lens.len()]
+        for j in 0u64..len {
+            let byte: u64 = 97u64 + ((line + j) % 26u64)
+            data.push(byte.to_u8())
+        }
+        data.push('\n')
+        line += 1u64
+    }
+    data
+}
+
+test "fixture generator produces the explicit 32-byte line pattern" {
+    let data = make_line_fixture(2u64)
+    let expected = std.bytes.of_str("abcdefghijklmnopqrstuvwxyzabcde\nbcdefghijklmnopqrstuvwxyzabcdef\n")
+    assert data.len() == 64u64
+    assert std.bytes.eq(data.view_of(), expected.view_of())
+}
+
+test "prefix_memory emits explicit literal prefixes and leaves cursor at stop offset" {
+    let input = MemoryInput { bytes: std.bytes.of_str("alpha\nbeta\ngamma\ndelta\n"), pos: 0u64 }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let buffer: [u8; 65536] = [0u8; 65536]
+    let end = run_prefix_once(mut input, line_options(2u64), mut buffer, mut out)
+    let expected = std.bytes.of_str("alpha\nbeta\n")
+    assert end == 11u64
+    assert out.len() == 11u64
+    assert std.bytes.eq(out.view_of(), expected.view_of())
+}
+
+test "prefix_memory matches reference for varied stopping offsets on 32-byte lines" {
+    let input = MemoryInput { bytes: make_line_fixture(FIXTURE_LINES), pos: 0u64 }
+    let out = std.bytes.Bytes.with_capacity(FIXTURE_BYTES)
+    let buffer: [u8; 65536] = [0u8; 65536]
+    let counts: Vec<u64> = [
+        0u64, 1u64, 2u64, 9u64, 10u64, 11u64,
+        511u64, 512u64, 513u64,
+        2040u64, 2047u64, 2048u64, 2049u64,
+        4096u64, 5000u64, 8191u64, 8192u64, 8193u64, 9000u64,
+    ]
+    for k in 0u64..counts.len() {
+        let count = counts[k]
+        let options = line_options(count)
+        let end = run_prefix_once(mut input, options, mut buffer, mut out)
+        let data: [u8] = input.bytes.view_of()
+        let expected = reference_end(data, options)
+        assert expected == std.num.min(count * LINE_LEN, FIXTURE_BYTES)
+        assert end == expected
+        assert out.len() == expected
+        assert std.bytes.eq(out.view_of(), data[0u64..expected])
+        assert prefix_checksum(out.view_of(), end) == prefix_checksum(data[0u64..expected], expected)
+    }
+}
+
+test "prefix_memory matches reference on mixed line lengths across chunk boundaries" {
+    let mixed = make_mixed_fixture()
+    assert mixed.len() > 65536u64
+    let input = MemoryInput { bytes: mixed, pos: 0u64 }
+    let out = std.bytes.Bytes.with_capacity(80000u64)
+    let buffer: [u8; 65536] = [0u8; 65536]
+    let counts: Vec<u64> = [0u64, 1u64, 2u64, 7u64, 23u64, 100u64, 500u64, 1000u64, 2000u64, 10000u64]
+    for k in 0u64..counts.len() {
+        let options = line_options(counts[k])
+        let end = run_prefix_once(mut input, options, mut buffer, mut out)
+        let data: [u8] = input.bytes.view_of()
+        let expected = reference_end(data, options)
+        assert end == expected
+        assert out.len() == expected
+        assert std.bytes.eq(out.view_of(), data[0u64..expected])
+    }
+}
+
+test "prefix_memory handles empty, no-newline, partial-line, and repeated separators" {
+    let empty: Vec<u8> = []
+    let input0 = MemoryInput { bytes: empty, pos: 0u64 }
+    check_input(mut input0, line_options(10u64), 0u64)
+
+    let input1 = MemoryInput { bytes: std.bytes.of_str("abcdef"), pos: 0u64 }
+    check_input(mut input1, line_options(1u64), 6u64)
+    check_input(mut input1, line_options(0u64), 0u64)
+
+    let input2 = MemoryInput { bytes: std.bytes.of_str("a\nb\ncdef"), pos: 0u64 }
+    check_input(mut input2, line_options(1u64), 2u64)
+    check_input(mut input2, line_options(2u64), 4u64)
+    check_input(mut input2, line_options(3u64), 8u64)
+    check_input(mut input2, line_options(10u64), 8u64)
+
+    let input3 = MemoryInput { bytes: std.bytes.of_str("\n\n\nabc\n"), pos: 0u64 }
+    check_input(mut input3, line_options(1u64), 1u64)
+    check_input(mut input3, line_options(2u64), 2u64)
+    check_input(mut input3, line_options(3u64), 3u64)
+    check_input(mut input3, line_options(4u64), 7u64)
+    check_input(mut input3, line_options(5u64), 7u64)
+}
+
+test "prefix_memory handles exact chunk boundary and crossing stops" {
+    let boundary = Vec.with_capacity<u8>(65538u64)
+    for _ in 0u64..65536u64 {
+        boundary.push('\n')
+    }
+    boundary.push('y')
+    boundary.push('\n')
+    let input = MemoryInput { bytes: boundary, pos: 0u64 }
+    check_input(mut input, line_options(65535u64), 65535u64)
+    check_input(mut input, line_options(65536u64), 65536u64)
+    check_input(mut input, line_options(65537u64), 65538u64)
+    check_input(mut input, line_options(70000u64), 65538u64)
+}
+
+test "prefix_memory honors NUL separator and bytes mode" {
+    let nul = Vec.with_capacity<u8>(5u64)
+    nul.push(65u8)
+    nul.push(0u8)
+    nul.push(66u8)
+    nul.push(0u8)
+    nul.push(67u8)
+    let input0 = MemoryInput { bytes: nul, pos: 0u64 }
+    let nul_options = Options {
+        count: 2u64,
+        bytes: false,
+        omit_last: false,
+        separator: 0u8,
+        headers: Headers.Never,
+    }
+    check_input(mut input0, nul_options, 4u64)
+
+    let input1 = MemoryInput { bytes: make_line_fixture(FIXTURE_LINES), pos: 0u64 }
+    let out = std.bytes.Bytes.with_capacity(FIXTURE_BYTES)
+    let buffer: [u8; 65536] = [0u8; 65536]
+    let counts: Vec<u64> = [0u64, 1u64, 10u64, 65536u64, 70000u64, 300000u64]
+    for k in 0u64..counts.len() {
+        let count = counts[k]
+        let options = byte_options(count)
+        let end = run_prefix_once(mut input1, options, mut buffer, mut out)
+        let data: [u8] = input1.bytes.view_of()
+        let expected = std.num.min(count, FIXTURE_BYTES)
+        assert end == expected
+        assert out.len() == expected
+        assert std.bytes.eq(out.view_of(), data[0u64..expected])
+    }
+}
+
+test "benchmark stopping offsets and checksums agree with the reference" {
+    let input = MemoryInput { bytes: make_line_fixture(FIXTURE_LINES), pos: 0u64 }
+    let out = std.bytes.Bytes.with_capacity(FIXTURE_BYTES)
+    let buffer: [u8; 65536] = [0u8; 65536]
+    let counts: Vec<u64> = [10u64, 512u64, 2040u64, 2048u64, 5000u64, 9000u64]
+    for k in 0u64..counts.len() {
+        let count = counts[k]
+        let options = line_options(count)
+        let end = run_prefix_once(mut input, options, mut buffer, mut out)
+        let data: [u8] = input.bytes.view_of()
+        let expected = reference_end(data, options)
+        assert end == expected
+        assert out.len() == expected
+        assert std.bytes.eq(out.view_of(), data[0u64..expected])
+        assert prefix_checksum(out.view_of(), end) == prefix_checksum(data[0u64..expected], expected)
+    }
+}
