@@ -94,7 +94,7 @@ priv fn parse(args: Vec<std.bytes.Bytes>) -> Options fails { Usage } {
             let head: u64 = if short { 2 } else { 7 }
             let bytes: bool = long_bytes || (short && word[1] == 'c')
             if word.len > head {
-                let offset: u64 = if !short || word[head] == '=' { head + 1 } else { head }
+                let offset: u64 = if short { head } else { head + 1 }
                 options.count = count_of(word[offset..word.len], bytes)?
             } else {
                 if index >= args.len() { invalid("missing count")? }

@@ -319,7 +319,38 @@ priv fn emit_record(mut output: std.bytes.Bytes, line: [u8], options: Options) -
     }
 }
 
+// With an empty field selection, coreutils 9.12 treats a read containing
+// delimiters as exhausted immediately. In a delimiter-free read it copies
+// complete records and carries only a short suffix for the next read.
+priv fn empty_fields(mut output: std.bytes.Bytes, mut pending: std.bytes.Bytes, data: [u8], options: Options) {
+    if options.suppress { return }
+    if options.separator == options.delimiter {
+        if pending.is_empty() && data.len() != 0 { pending.push_byte(options.separator) }
+        return
+    }
+    if find_byte(data, options.delimiter, 0) != data.len() {
+        pending.clear()
+        for byte in data {
+            if byte == options.separator { output.push_byte(byte) }
+        }
+        return
+    }
+    let end = data.len()
+    while end > 0 && data[end - 1] != options.separator { end -= 1 }
+    if end != 0 {
+        output.push_bytes(pending.view_of())
+        output.push_bytes(data[0..end])
+    }
+    pending.clear()
+    // GNU's multibyte input reader refills tails shorter than four bytes.
+    if end != 0 && data.len() - end < 4 { pending.push_bytes(data[end..data.len()]) }
+}
+
 priv fn cut_chunk(mut output: std.bytes.Bytes, mut pending: std.bytes.Bytes, data: [u8], options: Options) -> () {
+    if options.mode is .Fields && options.spans.is_empty() {
+        empty_fields(mut output, mut pending, data, options)
+        return
+    }
     if options.mode is .Fields && options.separator == options.delimiter {
         // An interior separator ends a field here. Only EOF ends the record.
         pending.push_bytes(data)

@@ -9,7 +9,7 @@ The default bundle contains twelve Linux CLI tools. The default flake bundle use
   reference tools. Run `nix build .#head` to build just `result/bin/bhead`.
   Nix sees Git-tracked files. Include new source files in the index when testing.
 - Eight applications live in `src/<tool>`. The flake fetches Blood sources for
-  jq, wc and sed, patches sed and pins a release archive for sort. Keep hashes
+  jq, wc and sed, patches wc and sed and pins a release archive for sort. Keep hashes
   and source provenance explicit. Never edit a Nix store path.
 - For a local package, work inside its directory and use `blood test --release`
   for tests, then `blood check`, `blood lint` and `blood build --release`.

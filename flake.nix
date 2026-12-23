@@ -81,7 +81,9 @@
             llvm.lld
             pkgs.patchelf
           ];
-          patches = lib.optional (name == "sed") ./src/sed/fast-path.patch;
+          patches =
+            lib.optional (name == "sed") ./src/sed/fast-path.patch
+            ++ lib.optional (name == "wc") ./src/wc/stdin.patch;
           buildPhase = ''
             export HOME="$TMPDIR" BLOOD_CC="$(command -v clang)"
             export BLOOD_JOBS=2 BLOOD_THREADS=2 BLOOD_JOBSERVER=off BLOOD_DAEMON=0
@@ -135,6 +137,7 @@
       packages.${system} = tools // {
         default = bundle;
         inherit blood replacements tar;
+        coverage = import ./tests/fuzz { inherit pkgs; };
       };
       checks.${system} = {
         tar =
@@ -165,6 +168,7 @@
             }
             ''
               python3 ${./tests/compare.py} ${bundle}
+              python3 ${./tests/fuzz/regressions.py} ${bundle}
               python3 ${./tests/compare.py} ${replacements} --unprefixed --large
               touch "$out"
             '';

@@ -46,7 +46,7 @@ source and uses the pinned upstream Linux baseline release for bsort.
 | --- | --- |
 | bbase64 | Binary encode and decode. Memory use grows with input size. |
 | bcat | Plain copies and continuous line numbering. Uses Linux splice and sendfile with buffered fallback. |
-| bcut | Byte ranges and single-byte delimiters. Field complements have known differences. |
+| bcut | Byte ranges and single-byte delimiters. Empty field complements follow coreutils 9.12 in the tested C-locale cases. |
 | bfind | Read-only traversal with type, name, depth and print predicates. No exec or delete. |
 | bhead | Byte and line prefixes. Negative counts can buffer the input. |
 | bjq | Upstream bjq with ThinLTO. Test each filter before relying on exact diagnostics or colors. |
@@ -55,7 +55,7 @@ source and uses the pinned upstream Linux baseline release for bsort.
 | bsed | Patched upstream bsed. Range reads can exit before EOF. Debug and sandbox flags are unsupported. |
 | bsort | C-locale ordering. Locale-aware results can differ from GNU sort. |
 | btail | One-shot byte and line suffixes. No follow mode. |
-| bwc | Upstream counts. Total modes and some stdin argument forms differ from GNU wc. |
+| bwc | Upstream counts. Use `-- -` for stdin and `./-` for a literal dash. Total modes differ from GNU wc. |
 
 ## Testing and profiling
 
@@ -81,3 +81,5 @@ package provides `tar` and `btar` without a GNU fallback. Both bundles omit it.
 Gzip has no fixed size cap. Disk extraction validates gzip into temporary
 storage first. See [supported commands and limits](src/tar/README.md).
 The [0.1 benchmark results](docs/tar-performance.md) predate streaming gzip.
+
+For repeatable CLI compatibility testing, see the [coverage-guided test guide](tests/fuzz/README.md).

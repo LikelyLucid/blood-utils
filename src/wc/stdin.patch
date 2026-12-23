@@ -1,0 +1,29 @@
+--- a/apps/bwc/main.blood
++++ b/apps/bwc/main.blood
+@@ -5,3 +5,3 @@
+ /// and streamed row-by-row (exiting immediately on `EPIPE`), and raw non-UTF-8 path bytes are
+-/// preserved end-to-end without lossy replacement. `-` reads stdin while `-- -` reads the literal
++/// preserved end-to-end without lossy replacement. `-` reads stdin even after `--`. Use `./-` for the literal
+ /// file named `-`.
+@@ -16,3 +16,3 @@
+ 
+-pub const HELP: str = "usage: bwc [OPTION]... [FILE]...\nPrint newline, word, character, byte and maximum line length counts.\n  -l, --lines            count newlines\n  -w, --words            count whitespace-separated words\n  -c, --bytes            count bytes\n  -m, --chars            count UTF-8 characters\n  -L, --max-line-length  longest display line\n  -h, --help             show this help\n  -V, --version          show the version\nWith no FILE, or when FILE is `-` before `--`, read standard input.\nPass `-- -` to read a literal file named `-`. The default is -l -w -c.\nExits 0 on success, 1 on an invalid flag or an I/O error.\n"
++pub const HELP: str = "usage: bwc [OPTION]... [FILE]...\nPrint newline, word, character, byte and maximum line length counts.\n  -l, --lines            count newlines\n  -w, --words            count whitespace-separated words\n  -c, --bytes            count bytes\n  -m, --chars            count UTF-8 characters\n  -L, --max-line-length  longest display line\n  -h, --help             show this help\n  -V, --version          show the version\nWith no FILE, or when FILE is `-`, read standard input.\nPass `./-` to read a literal file named `-`. The default is -l -w -c.\nExits 0 on success, 1 on an invalid flag or an I/O error.\n"
+ 
+@@ -66,3 +66,3 @@
+         if after_dash {
+-            inputs.push(Input { path: std.path.OsPath.from_bytes(v), stdin: false })
++            inputs.push(Input { path: std.path.OsPath.from_bytes(v), stdin: std.bytes.eq(v, b"-") })
+         } else if skip > 0u64 {
+--- a/apps/bwc/bwc_tests.blood
++++ b/apps/bwc/bwc_tests.blood
+@@ -550,3 +550,3 @@
+ 
+-test "parse_words supports -V and distinguishes - stdin from -- - literal file" {
++test "parse_words supports -V and recognizes stdin before and after --" {
+     assert parse_fault(["-V"]) is Option.Some(Fault.Version)
+@@ -557,3 +557,3 @@
+     assert mixed.inputs[1].path.eq_bytes("a.txt") && !mixed.inputs[1].stdin
+-    assert mixed.inputs[2].path.eq_bytes("-") && !mixed.inputs[2].stdin
++    assert mixed.inputs[2].path.eq_bytes("-") && mixed.inputs[2].stdin
+     assert mixed.inputs[3].path.eq_bytes("-b") && !mixed.inputs[3].stdin
