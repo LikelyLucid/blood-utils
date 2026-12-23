@@ -90,5 +90,7 @@ python3 bench.py "$root/measurements/tar/bin/btar" --gnu "$(command -v tar)" \
 
 Repeat with a fresh evidence directory for each build and trial. Compare
 creation, listing and extraction separately. Check extracted file hashes and
-report compressed sizes alongside timings. Keep synthetic inputs within the
-documented gzip limits.
+report compressed sizes alongside timings. Include gzip fixtures above 72 MiB
+and check available temporary space.
+Measure peak RSS and temporary storage separately. Test single-member input
+and concatenated members, including a corrupt final trailer.

@@ -73,12 +73,11 @@ see [AGENTS.md](AGENTS.md) and the [benchmark skill](.agents/skills/benchmark/SK
 Performance depends on CPU, input, output destination and process startup.
 Hardware counters may require host support.
 
-## Optional tar package
+## Standalone tar package
 
-Run `nix run github:LikelyLucid/blood-utils#tar -- -tf archive.tar` or build
-`nix build .#tar` for `result/bin/btar`. Both bundles exclude this experimental
-package. Extraction refuses overwrites, links and special entries. Use a fresh
-directory under your control. Gzip mode caps uncompressed archives at 64 MiB.
-Read the [format and extraction limits](src/tar/README.md) before use.
-
-See the [tar benchmark results](docs/tar-performance.md) for timing and output details.
+Run `nix run github:LikelyLucid/blood-utils#tar -- -tf archive.tar` or use
+`nix shell github:LikelyLucid/blood-utils#tar -c tar --version`. The separate
+package provides `tar` and `btar` without a GNU fallback. Both bundles omit it.
+Gzip has no fixed size cap. Disk extraction validates gzip into temporary
+storage first. See [supported commands and limits](src/tar/README.md).
+The [0.1 benchmark results](docs/tar-performance.md) predate streaming gzip.

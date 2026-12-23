@@ -1,6 +1,16 @@
 namespace btar
 
 extern service Platform {
+    fn read_link(fd: i32, mut target: [u8]) -> i32 = "btar_read_link"
+    fn link_member(state: u64, name: [u8], target: [u8], hard: u8) -> i32 = "btar_link_member"
+    fn edit_target(state: u64, input: i32, leaf: [u8]) -> i32 = "btar_edit_target"
+    fn edit_finish(state: u64, input: i32) -> i32 = "btar_edit_finish"
+    fn copy_span(input: i32, output: i32, offset: u64, count: u64) -> i32 = "btar_copy_span"
+    fn compare_open(root: i32, name: [u8], mut fields: [u64]) -> i32 = "btar_compare_open"
+    fn compare_bytes(fd: i32, data: [u8]) -> i32 = "btar_compare_bytes"
+    fn temporary() -> i32 = "btar_temporary"
+    fn rewind(fd: i32) -> i32 = "btar_rewind"
+    fn compressed(fd: i32) -> i32 = "btar_compressed"
     fn directory(path: [u8]) -> i32 = "btar_directory"
     fn archive(path: [u8], create: u8) -> i32 = "btar_archive"
     fn source(root: i32, name: [u8], mut fields: [u64]) -> i32 = "btar_source"
@@ -17,10 +27,12 @@ extern service Platform {
     fn end_extract(state: u64) -> () = "btar_end_extract"
     fn extract_dir(root: i32, path: [u8]) -> i32 = "btar_extract_dir"
     fn extract_file(state: u64, path: [u8]) -> i32 = "btar_extract_file"
-    fn commit_file(state: u64) -> i32 = "btar_commit_file"
+    fn stamp(mtime: i64, mut text: [u8]) -> u64 = "btar_stamp"
+    fn matches(pattern: [u8], path: [u8], unanchored: u8) -> i32 = "btar_matches"
+    fn commit_file(state: u64, mode: u32, mtime: i64, policy: u8, preserve: u8, touch: u8) -> i32 = "btar_commit_file"
 }
 
-priv enum Error { Cli { message: str }, Io { message: str } }
+priv enum Error { Different, Cli { message: str }, Io { message: str } }
 
 priv struct Command {
     action: u8 = 0,
@@ -29,12 +41,27 @@ priv struct Command {
     operands: Vec<str> = [],
     help: bool = false,
     version: bool = false,
-    ustar_option: bool = false,
+    excludes: Vec<str> = [],
+    wildcards: bool = false,
+    nul: bool = false,
+    from_list: bool = false,
+    numeric: bool = false,
+    policy: u8 = 0,
+    preserve: u8 = 0,
+    touch: u8 = 0,
+    format: tar.Format = .Gnu,
+    explicit_format: bool = false,
+    verbose: bool = false,
+    auto: bool = false,
+    stdout: bool = false,
+    strip: u64 = 0,
+    recurse: bool = true,
     gzip: bool = false,
+    zstd: bool = false,
+    use_xz: bool = false,
 }
 
-priv const GZIP_TAR_LIMIT: u64 = 67_108_864
-priv const GZIP_INPUT_LIMIT: u64 = 75_497_472
+priv const MEMBER_BYTES: u64 = 4_194_304
 
 priv fn set_action(mut command: Command, action: u8) fails { Error } {
     if command.action != 0 {
@@ -47,7 +74,19 @@ priv fn set_value(mut command: Command, key: u8, value: str) fails { Error } {
     if value.is_empty() {
         fail .Cli { message: "empty option value" }
     }
-    if key == 'f' {
+    if key == 'H' {
+        command.explicit_format = true
+        command.format = match value {
+            "gnu" => .Gnu,
+            "posix" | "pax" => .Pax,
+            "ustar" => .Ustar,
+            _ => fail .Cli { message: "unsupported archive format: $value" },
+        }
+    } else if key == 's' {
+        command.strip = try { std.num.parse_u64(value)? } catch {
+            _ => fail .Cli { message: "invalid component count" },
+        }
+    } else if key == 'f' {
         if !command.archive.is_empty() { fail .Cli { message: "repeated -f" } }
         command.archive = value.clone()
     } else {
@@ -56,7 +95,44 @@ priv fn set_value(mut command: Command, key: u8, value: str) fails { Error } {
     }
 }
 
-priv fn parse(args: Vec<str>) -> Command fails { Error } {
+priv fn load_paths(mut command: Command, path: str, exclude: bool)
+    needs { Platform } fails { Error, std.Malformed }
+{
+    let fd = if path == "-" { 0 } else { Platform.archive(path, 0) }
+    if fd < 0 { fail .Io { message: "cannot open file list: $path" } }
+    defer { if path != "-" { let _ = Platform.close(fd) } }
+    if !exclude { command.from_list = true }
+    let separator: u8 = if command.nul && !exclude { 0 } else { 10 }
+    let buffer = Vec.filled<u8>(65536, 0)
+    let line = std.bytes.Bytes.new()
+    loop {
+        let chunk = buffer.items.slice_mut(0, buffer.len())
+        let n = read_into(fd, mut chunk)?
+        for i in 0..n + 1 {
+            if i == n && n != 0 { break }
+            if i == n || buffer[i] == separator {
+                if !line.is_empty() {
+                    let key = line.to_str()?
+                    if exclude {
+                        command.excludes.push(key.clone())
+                    } else {
+                        if separator != 0 && key.starts_with("-") {
+                            fail .Cli { message: "use --null for literal leading dashes in file lists" }
+                        }
+                        command.operands.push(key.clone())
+                    }
+                    line.clear()
+                }
+            } else {
+                if buffer[i] == 0 || line.len() >= 4096 { fail .Cli { message: "invalid file list entry" } }
+                line.push_byte(buffer[i])
+            }
+        }
+        if n == 0 { break }
+    }
+}
+
+priv fn parse(args: Vec<str>) -> Command needs { Platform } fails { Error, std.Malformed } {
     let command = Command {}
     let index: u64 = 0
     let options = true
@@ -68,20 +144,67 @@ priv fn parse(args: Vec<str>) -> Command fails { Error } {
             options = false
         } else if options && arg.starts_with("--") {
             match arg {
+                "--compare" | "--diff" => set_action(mut command, 'd')?,
+                "--append" => set_action(mut command, 'r')?,
+                "--update" => set_action(mut command, 'u')?,
+                "--concatenate" | "--catenate" => set_action(mut command, 'A')?,
+                "--delete" => set_action(mut command, 'D')?,
                 "--create" => set_action(mut command, 'c')?,
                 "--list" => set_action(mut command, 't')?,
-                "--extract" => set_action(mut command, 'x')?,
+                "--extract" | "--get" => set_action(mut command, 'x')?,
                 "--help" => { command.help = true },
                 "--version" => { command.version = true },
-                "--gzip" => { command.gzip = true },
-                "--format=ustar" => { command.ustar_option = true },
+                "--gzip" | "--gunzip" | "--ungzip" => { command.gzip = true },
+                "--xz" => { command.use_xz = true },
+                "--zstd" => { command.zstd = true },
+                "--auto-compress" => { command.auto = true },
+                "--overwrite" => { command.policy = 1 },
+                "--skip-old-files" => { command.policy = 2 },
+                "--keep-old-files" => { command.policy = 0 },
+                "--same-permissions" | "--preserve-permissions" => { command.preserve = 1 },
+                "--no-same-permissions" => { command.preserve = 0 },
+                "--touch" => { command.touch = 1 },
+                "--numeric-owner" => { command.numeric = true },
+                "--no-same-owner" => {},
+                "--wildcards" => { command.wildcards = true },
+                "--null" => { command.nul = true },
+                "--no-null" => { command.nul = false },
+                "--files-from" | "--exclude-from" => {
+                    if index == args.len() { fail .Cli { message: "missing file list" } }
+                    load_paths(mut command, args[index], arg == "--exclude-from")?
+                    index += 1
+                },
+                "--exclude" => {
+                    if index == args.len() { fail .Cli { message: "missing exclusion" } }
+                    command.excludes.push(args[index].clone())
+                    index += 1
+                },
+                "--verbose" => { command.verbose = true },
+                "--to-stdout" => { command.stdout = true },
+                "--no-recursion" => { command.recurse = false },
+                "--recursion" => { command.recurse = true },
+                "--format" | "--strip-components" => {
+                    if index == args.len() { fail .Cli { message: "missing option value" } }
+                    set_value(mut command, if arg == "--format" { 'H' } else { 's' }, args[index])?
+                    index += 1
+                },
                 "--file" | "--directory" => {
                     if index == args.len() { fail .Cli { message: "missing value for $arg" } }
                     set_value(mut command, if arg == "--file" { 'f' } else { 'C' }, args[index])?
                     index += 1
                 },
                 _ => {
-                    if arg.starts_with("--file=") {
+                    if arg.starts_with("--files-from=") {
+                        load_paths(mut command, arg[13..arg.len()].clone(), false)?
+                    } else if arg.starts_with("--exclude-from=") {
+                        load_paths(mut command, arg[15..arg.len()].clone(), true)?
+                    } else if arg.starts_with("--exclude=") {
+                        command.excludes.push(arg[10..arg.len()].clone())
+                    } else if arg.starts_with("--format=") {
+                        set_value(mut command, 'H', arg[9..arg.len()].clone())?
+                    } else if arg.starts_with("--strip-components=") {
+                        set_value(mut command, 's', arg[19..arg.len()].clone())?
+                    } else if arg.starts_with("--file=") {
                         set_value(mut command, 'f', arg[7..arg.len()].clone())?
                     } else if arg.starts_with("--directory=") {
                         set_value(mut command, 'C', arg[12..arg.len()].clone())?
@@ -97,9 +220,25 @@ priv fn parse(args: Vec<str>) -> Command fails { Error } {
                 let flag = arg.byte(position)
                 position += 1
                 match flag {
-                    'c' | 't' | 'x' => set_action(mut command, flag)?,
+                    'c' | 't' | 'x' | 'r' | 'u' | 'A' | 'd' => set_action(mut command, flag)?,
+                    'J' => { command.use_xz = true },
                     'z' => { command.gzip = true },
-                    'f' | 'C' => {
+                    'p' => { command.preserve = 1 },
+                    'm' => { command.touch = 1 },
+                    'k' => { command.policy = 0 },
+                    'O' => { command.stdout = true },
+                    'v' => { command.verbose = true },
+                    'a' => { command.auto = true },
+                    'T' | 'X' => {
+                        if short && position < arg.len() {
+                            load_paths(mut command, arg[position..arg.len()].clone(), flag == 'X')?
+                            break
+                        }
+                        if index == args.len() { fail .Cli { message: "missing file list" } }
+                        load_paths(mut command, args[index], flag == 'X')?
+                        index += 1
+                    },
+                    'f' | 'C' | 'H' => {
                         if short && position < arg.len() {
                             let value = arg[position..arg.len()].clone()
                             set_value(mut command, flag, value)?
@@ -117,18 +256,38 @@ priv fn parse(args: Vec<str>) -> Command fails { Error } {
         }
     }
     if command.help || command.version { return command }
-    if command.action == 0 || command.archive.is_empty() {
-        fail .Cli { message: "operation and -f ARCHIVE are required" }
+    if command.action == 0 { fail .Cli { message: "operation required" } }
+    if command.archive.is_empty() { command.archive = "-" }
+    if command.action == 'r' || command.action == 'u' || command.action == 'D' || command.action == 'A' {
+        if command.archive == "-" || command.gzip || command.zstd || command.use_xz || command.auto || command.operands.is_empty() {
+            fail .Cli { message: "edits require a named plain archive and operands" }
+        }
+        if command.action == 'A' && !command.directory.is_empty() {
+            fail .Cli { message: "concatenate requires direct archive paths" }
+        }
     }
-    if command.action == 'c' && command.operands.is_empty() {
+    if command.auto && command.action == 'c' {
+        if command.archive.ends_with(".gz") || command.archive.ends_with(".tgz") {
+            command.gzip = true
+        } else if command.archive.ends_with(".zst") || command.archive.ends_with(".tzst") {
+            command.zstd = true
+        } else if command.archive.ends_with(".xz") || command.archive.ends_with(".txz") {
+            command.use_xz = true
+        } else if !command.archive.ends_with(".tar") {
+            fail .Cli { message: "unsupported compression suffix" }
+        }
+    }
+    if (command.gzip && command.zstd) || (command.use_xz && (command.gzip || command.zstd)) { fail .Cli { message: "conflicting compression options" } }
+    if command.action != 'x' && (command.stdout || command.strip != 0) {
+        fail .Cli { message: "extraction option requires -x" }
+    }
+    if command.action == 'c' && command.operands.is_empty() && !command.from_list {
         fail .Cli { message: "create requires at least one path" }
     }
-    if command.action != 'c' && (!command.operands.is_empty() || command.ustar_option) {
-        fail .Cli { message: "member selection and read format overrides are unsupported" }
+    if command.action != 'c' && command.explicit_format {
+        fail .Cli { message: "read format overrides are unsupported" }
     }
-    if command.action == 't' && !command.directory.is_empty() {
-        fail .Cli { message: "-C is only supported for create or extract" }
-    }
+    if command.action == 't' && !command.directory.is_empty() { command.directory = "." }
     if command.directory.is_empty() { command.directory = "." }
     command
 }
@@ -145,47 +304,119 @@ priv fn read_into(fd: i32, mut buffer: [u8]) -> u64 needs { Platform } fails { E
     n.to_u64()
 }
 
+priv struct Inode { dev: u64, ino: u64, path: str }
+
 priv struct Sink {
+    links: Vec<Inode> = [],
+    excludes: Vec<str>,
+    verbose_fd: i32,
+    recurse: bool,
     fields: Vec<u64>,
     fd: i32,
-    gzip: bool,
+    compressed: bool,
+    zstd: bool,
+    use_xz: bool,
     pending: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
 
-priv fn emit(mut sink: Sink, data: [u8]) needs { Platform } fails { Error } {
-    if sink.gzip {
-        if data.len > GZIP_TAR_LIMIT - sink.pending.len() {
-            fail .Io { message: "gzip tar stream exceeds 64 MiB" }
-        }
-        sink.pending.push_bytes(data)
+// RFC 1952 permits a sequence of independently checksummed gzip members.
+priv fn flush_member(mut sink: Sink) needs { Platform } fails { Error } {
+    if sink.pending.is_empty() { return }
+    let encoded = if sink.use_xz {
+        xz.compress(sink.pending.view_of())
+    } else if sink.zstd {
+        std.compress.zstd.compress(sink.pending.view_of())
     } else {
-        write_to(sink.fd, data)?
+        std.compress.gzip.compress(sink.pending.view_of())
+    }
+    write_to(sink.fd, encoded)?
+    sink.pending.clear()
+}
+
+priv fn emit(mut sink: Sink, data: [u8]) needs { Platform } fails { Error } {
+    if !sink.compressed { write_to(sink.fd, data)?; return }
+    let at: u64 = 0
+    while at < data.len {
+        let end = at + std.num.min(MEMBER_BYTES - sink.pending.len(), data.len - at)
+        sink.pending.push_bytes(data[at..end])
+        if sink.pending.len() == MEMBER_BYTES { flush_member(mut sink)? }
+        at = end
     }
 }
 
-priv fn read_gzip(input: i32, mut buffer: Vec<u8>) -> Vec<u8>
+priv fn inflate_next(input: i32, mut dec: std.compress.gzip.Decoder, mut buffer: Vec<u8>, mut out: Vec<u8>)
     needs { Platform } fails { Error }
 {
-    let encoded = std.bytes.Bytes.new()
-    loop {
+    out.clear()
+    while !dec.is_finished() {
+        let (_, drained) = dec.push_bounded(b"", 262144, mut out) catch { error => fail .Io { message: "gzip rejected: ${std.text.show(error)}" } }
+        if drained != 0 { return }
         let chunk = buffer.items.slice_mut(0, buffer.len())
         let n = read_into(input, mut chunk)?
-        if n == 0 { break }
-        if n > GZIP_INPUT_LIMIT - encoded.len() {
-            fail .Io { message: "gzip input exceeds 72 MiB" }
+        if n == 0 {
+            let _ = dec.finish_bounded(262144, mut out) catch { error => fail .Io { message: "gzip rejected: ${std.text.show(error)}" } }
+            return
         }
+        let (_, made) = dec.push_bounded(buffer.view_of()[0..n], 262144, mut out) catch { error => fail .Io { message: "gzip rejected: ${std.text.show(error)}" } }
+        if made != 0 { return }
+    }
+}
+
+priv fn decoder() -> std.compress.gzip.Decoder {
+    std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+}
+
+// The upstream XZ codec is one-shot, unlike gzip and Zstandard.
+priv fn decode_xz(fd: i32, spool: i32) needs { Platform } fails { Error } {
+    let encoded = std.bytes.Bytes.new()
+    let buffer = Vec.filled<u8>(65536, 0)
+    loop {
+        let chunk = buffer.items.slice_mut(0, buffer.len())
+        let n = read_into(fd, mut chunk)?
+        if n == 0 { break }
+        if encoded.len() + n > 536870912 { fail .Io { message: "XZ input exceeds 512 MiB" } }
         encoded.push_bytes(buffer.view_of()[0..n])
     }
-    std.compress.gzip.decompress(encoded.view_of(), GZIP_TAR_LIMIT) catch {
-        error => fail .Io { message: "gzip rejected: ${std.text.show(error)}" },
+    let decoded = xz.decompress(encoded.view_of(), 536870912) catch {
+        error => fail .Io { message: "XZ rejected: ${std.text.show(error)}" },
     }
+    write_to(spool, decoded.view_of())?
+}
+
+priv fn decode_zstd(fd: i32, spool: i32) needs { Platform } fails { Error } {
+    let dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX })
+    let buffer = Vec.filled<u8>(65536, 0)
+    let out: Vec<u8> = []
+    loop {
+        let chunk = buffer.items.slice_mut(0, buffer.len())
+        let n = read_into(fd, mut chunk)?
+        if n == 0 { break }
+        let at: u64 = 0
+        loop {
+            out.clear()
+            let (used, made) = dec.push_bounded(buffer.view_of()[at..n], 262144, mut out) catch { error => fail .Io { message: "Zstandard rejected: ${std.text.show(error)}" } }
+            at += used
+            if made != 0 { write_to(spool, out.view_of())? }
+            if at == n && made == 0 { break }
+            if made == 0 && used == 0 { fail .Io { message: "stalled zstd decoder" } }
+        }
+    }
+    out.clear()
+    let _ = dec.finish_reuse(mut out) catch { error => fail .Io { message: "Zstandard rejected: ${std.text.show(error)}" } }
+    write_to(spool, out.view_of())?
 }
 
 priv fn source(root: i32, name: str, mut sink: Sink) -> i32 needs { Platform } fails { Error } {
-    let fd = Platform.source(root, name, mut sink.fields.items.slice_mut(0, 6))
+    let fd = Platform.source(root, name, mut sink.fields.items.slice_mut(0, 11))
     if fd == -2 { fail .Io { message: "output archive is also an input: $name" } }
     if fd < 0 { fail .Io { message: "cannot open regular file or directory: $name" } }
     fd
+}
+
+priv fn safe_link(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") { return false }
+    for part in path.split("/") { if part == ".." { return false } }
+    true
 }
 
 priv fn add_entry(fd: i32, name: str, mut sink: Sink, mut writer: tar.Writer, mut buffer: Vec<u8>)
@@ -196,11 +427,39 @@ priv fn add_entry(fd: i32, name: str, mut sink: Sink, mut writer: tar.Writer, mu
     if sink.fields[4].to_i64() < 0 { fail .Io { message: "cannot represent source metadata: $name" } }
     let header = if kind == 1 {
         tar.Header.dir(name)
+    } else if kind == 2 {
+        let n = Platform.read_link(fd, mut buffer.items.slice_mut(0, 4097))
+        if n <= 0 || n > 4096 { fail member_error(name, "cannot read symbolic link") }
+        let target = std.text.from_utf8_slice(buffer.view_of()[0..n.to_u64()])?
+        if !safe_link(target) { fail member_error(name, "unsafe symbolic link") }
+        tar.Header.symlink(name, target)
     } else {
         tar.Header.file(name, sink.fields[2])
     }
+    if kind == 0 && sink.fields[10] > 1 {
+        let dev = sink.fields[8]
+        let ino = sink.fields[9]
+        for prior in sink.links {
+            if prior.dev == dev && prior.ino == ino {
+                header = tar.Header.hardlink(name, prior.path)
+                break
+            }
+        }
+        if header.kind is .Regular {
+            sink.links.push(Inode { dev, ino, path: name.clone() })
+        }
+    }
+    header.uid = sink.fields[6]
+    header.gid = sink.fields[7]
     header.mode = sink.fields[3].to_u32()
     header.mtime = sink.fields[4].to_i64()
+    if sink.verbose_fd >= 0 {
+        let line = std.bytes.Bytes.new()
+        escape_name(mut line, name)
+        if kind == 1 { line.push_byte('/') }
+        line.push_byte(10)
+        write_to(sink.verbose_fd, line.view_of())?
+    }
     let frame: Vec<u8> = []
     if header.size == 0 {
         writer.write_entry(header, [], mut frame)?
@@ -209,7 +468,7 @@ priv fn add_entry(fd: i32, name: str, mut sink: Sink, mut writer: tar.Writer, mu
         emit(mut sink, frame)?
         frame.clear()
         let remaining = header.size
-        if !sink.gzip && remaining >= 8192 {
+        if !sink.compressed && remaining >= 8192 {
             let sent = Platform.transfer(fd, sink.fd, remaining)
             writer.account_data(sent)?
             remaining -= sent
@@ -225,7 +484,7 @@ priv fn add_entry(fd: i32, name: str, mut sink: Sink, mut writer: tar.Writer, mu
         writer.end_entry(mut frame)?
     }
     emit(mut sink, frame)?
-    if kind == 1 {
+    if kind == 1 && sink.recurse {
         let scan = Platform.scan(fd)
         if scan == 0 { fail .Io { message: "cannot enumerate directory: $name" } }
         defer { let _ = Platform.end_scan(scan) }
@@ -235,10 +494,12 @@ priv fn add_entry(fd: i32, name: str, mut sink: Sink, mut writer: tar.Writer, mu
             if n == 0 { break }
             if n < 0 { fail .Io { message: "cannot enumerate directory: $name" } }
             let leaf = std.text.from_utf8_slice(buffer.view_of()[0..n.to_u64()])?
+            if leaf.starts_with(".btar-stage-") { fail member_error(leaf, "reserved staging name") }
             if leaf.contains("\\") {
                 fail .Io { message: "backslash in input member name" }
             }
             let path = "$name/$leaf"
+            if excluded(sink.excludes, path)? { continue }
             let child = source(fd, leaf, mut sink)?
             defer { let _ = Platform.close(child) }
             add_entry(child, path, mut sink, mut writer, mut buffer)?
@@ -246,10 +507,10 @@ priv fn add_entry(fd: i32, name: str, mut sink: Sink, mut writer: tar.Writer, mu
     }
 }
 
-priv fn add_operand(root: i32, path: str, mut sink: Sink, mut writer: tar.Writer, mut buffer: Vec<u8>)
+priv fn add_operand(root: i32, path: str, previous: i64, mut sink: Sink, mut writer: tar.Writer, mut buffer: Vec<u8>)
     needs { Platform } fails { Error, tar.Error, std.Malformed }
 {
-    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.len() > 255 {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.len() > 4096 {
         fail .Io { message: "unsafe or unrepresentable input path: $path" }
     }
     let parts: Vec<str> = []
@@ -265,28 +526,31 @@ priv fn add_operand(root: i32, path: str, mut sink: Sink, mut writer: tar.Writer
         let _ = Platform.close(fd)
         fd = next
     }
+    if previous >= 0 && sink.fields[5] == 0 && sink.fields[4].to_i64() <= previous { return }
     add_entry(fd, name, mut sink, mut writer, mut buffer)?
 }
 
-priv fn create_archive(command: Command, root: i32, output: i32)
+priv fn create_archive(command: Command, root: i32, output: i32, identity: i32, times: Vec<i64>)
     needs { Platform } fails { Error, tar.Error, std.Malformed }
 {
-    let writer = tar.Writer.for_format(.Ustar, tar.Options.raw())
-    let sink = Sink { fd: output, gzip: command.gzip, fields: Vec.filled<u64>(6, 0) }
-    if Platform.identity(output, mut sink.fields.items.slice_mut(0, 6)) != 0 {
+    let writer = tar.Writer.for_format(command.format, tar.Options.raw())
+    let excludes: Vec<str> = []
+    for pattern in command.excludes { excludes.push(pattern.clone()) }
+    let sink = Sink { excludes: move excludes, verbose_fd: if command.verbose { if output == 1 { 2 } else { 1 } } else { -1 },
+        recurse: command.recurse, fd: output, compressed: command.gzip || command.zstd || command.use_xz, use_xz: command.use_xz, zstd: command.zstd, fields: Vec.filled<u64>(11, 0) }
+    if Platform.identity(identity, mut sink.fields.items.slice_mut(0, 11)) != 0 {
         fail .Io { message: "cannot inspect output archive" }
     }
     let buffer = Vec.filled<u8>(65536, 0)
-    for path in command.operands {
-        add_operand(root, path, mut sink, mut writer, mut buffer)?
+    for i in 0..command.operands.len() {
+        let path = command.operands[i]
+        if excluded(command.excludes, path)? { continue }
+        add_operand(root, path, if command.action == 'u' { times[i] } else { -1 }, mut sink, mut writer, mut buffer)?
     }
     let trailer: Vec<u8> = []
     tar.Writer.finish(move writer, mut trailer)?
     emit(mut sink, trailer)?
-    if command.gzip {
-        let encoded = std.compress.gzip.compress(sink.pending.view_of())
-        write_to(output, encoded)?
-    }
+    if sink.compressed { flush_member(mut sink)? }
 }
 
 priv fn escape_name(mut out: std.bytes.Bytes, path: str) {
@@ -323,32 +587,120 @@ priv fn member_error(path: str, message: str) -> Error {
     .Io { message: "$message: $escaped" }
 }
 
-priv fn read_archive(input: i32, root: i32, extract: bool, gzip: bool)
+priv fn verbose_header(mut out: std.bytes.Bytes, h: tar.Header, numeric: bool) needs { Platform } {
+    let mode = h.mode.to_u16()
+    out.push_byte(match h.kind { .Directory => 'd', .Symlink => 'l', .Regular => '-', .Hardlink => 'h' })
+    for group in 0u64..3u64 {
+        let shift = ((2u64 - group) * 3u64).to_u16()
+        let bits = (mode >> shift) & 7u16
+        out.push_byte(if bits & 4u16 != 0u16 { 'r' } else { '-' })
+        out.push_byte(if bits & 2u16 != 0u16 { 'w' } else { '-' })
+        let executable = bits & 1u16 != 0u16
+        let special = mode & (2048u16 >> group.to_u16()) != 0u16
+        let execute_byte: u8 = if special {
+            if group == 2u64 {
+                if executable { 't' } else { 'T' }
+            } else {
+                if executable { 's' } else { 'S' }
+            }
+        } else {
+            if executable { 'x' } else { '-' }
+        }
+        out.push_byte(execute_byte)
+    }
+    let user = if numeric || h.uname.is_empty() { "${h.uid}" } else { h.uname.clone() }
+    let group = if numeric || h.gname.is_empty() { "${h.gid}" } else { h.gname.clone() }
+    let size = "${h.size}"
+    out.push_byte(32)
+    escape_name(mut out, user)
+    out.push_byte('/')
+    escape_name(mut out, group)
+    let width = user.len() + group.len() + 1 + size.len()
+    let spaces = if width < 19 { 19 - width } else { 1u64 }
+    for _i in 0..spaces { out.push_byte(32) }
+    out.push_str(size)
+    out.push_byte(32)
+    let text = Vec.filled<u8>(64, 0)
+    let n = Platform.stamp(h.mtime, mut text.items.slice_mut(0, 64))
+    out.push_bytes(text.view_of()[0..n])
+    out.push_byte(32)
+}
+
+priv fn excluded(patterns: Vec<str>, path: str) -> bool needs { Platform } fails { Error } {
+    for pattern in patterns {
+        let hit = Platform.matches(pattern, path, 1)
+        if hit < 0 { fail .Io { message: "cannot match exclusion" } }
+        if hit != 0 { return true }
+    }
+    false
+}
+
+priv fn selected(command: Command, path: str, mut found: Vec<u8>) -> bool needs { Platform } fails { Error } {
+    if excluded(command.excludes, path)? { return false }
+    if command.operands.is_empty() { return !command.from_list }
+    let matched = false
+    for i in 0..command.operands.len() {
+        let key = command.operands[i]
+        let hit = if command.wildcards { Platform.matches(key, path, 0) } else { 0 }
+        if hit < 0 { fail .Io { message: "cannot match pattern" } }
+        if hit != 0 || path == key || (command.recurse && path.starts_with(key) &&
+            (key.ends_with("/") || (path.len() > key.len() && path.byte(key.len()) == '/'))) {
+            found[i] = 1
+            matched = true
+        }
+    }
+    matched
+}
+
+priv fn strip_path(path: str, count: u64) -> str {
+    if count == 0 { return path.clone() }
+    let parts: Vec<str> = []
+    let seen: u64 = 0
+    for part in path.split("/") {
+        if !part.is_empty() {
+            if seen >= count { parts.push(part.clone()) }
+            seen += 1
+        }
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn read_archive(input: i32, root: i32, command: Command, gzip: bool)
     needs { Platform } fails { Error, tar.Error }
 {
-    let options = if extract { tar.Options.standard() } else { tar.Options.raw() }
-    if extract {
+    let extract = command.action == 'x'
+    let found = Vec.filled<u8>(command.operands.len(), 0)
+    let compare = command.action == 'd'
+    let source_fd: i32 = -1
+    defer { if source_fd >= 0 { let _ = Platform.close(source_fd) } }
+    let differs = false
+    let options = if (extract && !command.stdout) || compare { tar.Options.standard() } else { tar.Options.raw() }
+    if extract && !command.stdout {
         options.members = .Extract
         options.fold_ascii_case = false
     }
     let reader = tar.Reader.with_options(options)
-    let state = if extract { Platform.extract(root) } else { 0u64 }
-    if extract && state == 0 { fail .Io { message: "cannot allocate extraction state" } }
-    defer { if extract { Platform.end_extract(state) } }
+    let state = if extract && !command.stdout { Platform.extract(root) } else { 0u64 }
+    if extract && !command.stdout && state == 0 { fail .Io { message: "cannot allocate extraction state" } }
+    defer { if state != 0 { Platform.end_extract(state) } }
+    let mode: u32 = 0
+    let mtime: i64 = 0
     let output: i32 = -1
     let name = ""
+    let link = ""
+    let hard: u8 = 0
     let buffer = Vec.filled<u8>(65536, 0)
-    let seekable = !gzip && Platform.seek(input, 0) == 0
-    let block = if seekable || gzip { 4096u64 } else { buffer.len() }
-    let inflated = if gzip { read_gzip(input, mut buffer)? } else { [] }
-    let position: u64 = 0
+    let seekable = !compare && !gzip && Platform.seek(input, 0) == 0
+    let block = if seekable { 4096u64 } else { buffer.len() }
+    let dec = decoder()
+    let inflated: Vec<u8> = []
     let listing = std.bytes.Bytes.new()
     loop {
         let n: u64 = 0
         if gzip {
-            n = std.num.min(block, inflated.len() - position)
-            if n != 0 { reader.push(inflated.view_of()[position..position + n]) }
-            position += n
+            inflate_next(input, mut dec, mut buffer, mut inflated)?
+            n = inflated.len()
+            if n != 0 { reader.push(inflated.view_of()) }
         } else {
             let chunk = buffer.items.slice_mut(0, block)
             n = read_into(input, mut chunk)?
@@ -358,32 +710,110 @@ priv fn read_archive(input: i32, root: i32, extract: bool, gzip: bool)
         loop {
             match reader.next()? {
                 .Entry { header } => {
-                    if extract {
+                    if !selected(command, header.path, mut found)? { continue }
+                    if compare {
+                        let info = Vec.filled<u64>(11, 0)
+                        source_fd = Platform.compare_open(root, header.path, mut info.items.slice_mut(0, 11))
+                        let mismatch = source_fd < 0
+                        if !mismatch {
+                            if header.kind is .Hardlink {
+                                let other = Vec.filled<u64>(11, 0)
+                                let ref_fd = Platform.compare_open(root, header.link, mut other.items.slice_mut(0, 11))
+                                mismatch = ref_fd < 0 || info[8] != other[8] || info[9] != other[9]
+                                if ref_fd >= 0 { let _ = Platform.close(ref_fd) }
+                            } else if header.kind is .Symlink {
+                                let bytes = Vec.filled<u8>(4097, 0)
+                                let length = Platform.read_link(source_fd, mut bytes.items.slice_mut(0, 4097))
+                                let target: [u8] = header.link
+                                mismatch = info[5] != 2 || length < 0 || bytes.view_of()[0..length.to_u64()] != target
+                            } else {
+                                mismatch = info[5] != (if header.kind is .Directory { 1u64 } else { 0u64 }) ||
+                                    info[3] != (header.mode & 511u32).to_u64() || info[6] != header.uid || info[7] != header.gid
+                                if header.kind is .Regular {
+                                    mismatch = mismatch || info[2] != header.size || info[4].to_i64() != header.mtime
+                                }
+                            }
+                        }
                         name = header.path.clone()
+                        if mismatch {
+                            differs = true
+                            escape_name(mut listing, name)
+                            listing.push_str(": missing or metadata differs\n")
+                        }
+                        continue
+                    }
+                    if extract {
+                        name = strip_path(header.path, command.strip)
+                        if name.is_empty() { continue }
+                        if command.verbose {
+                            let line = std.bytes.Bytes.new()
+                            escape_name(mut line, header.path)
+                            if header.kind is .Directory && !header.path.ends_with("/") { line.push_byte('/') }
+                            line.push_byte(10)
+                            write_to(if command.stdout { 2 } else { 1 }, line.view_of())?
+                        }
+                        if command.stdout {
+                            if header.kind is .Regular { output = 1 }
+                            continue
+                        }
                         if header.kind is .Directory {
                             if Platform.extract_dir(root, name) != 0 {
                                 fail member_error(name, "cannot prepare directory")
                             }
                         } else if header.kind is .Regular {
+                            mode = header.mode
+                            mtime = header.mtime
                             output = Platform.extract_file(state, name)
                             if output < 0 { fail member_error(name, "cannot stage file") }
                         } else {
-                            fail member_error(name, "unsupported archive entry type")
+                            if !safe_link(header.link) || header.size != 0 {
+                                fail member_error(name, "unsafe link")
+                            }
+                            hard = if header.kind is .Hardlink { 1 } else { 0 }
+                            // The reader proves prior-file membership. Filtering or
+                            // remapping could turn that into a preexisting host file.
+                            if hard != 0 && (command.strip != 0 || !command.operands.is_empty() ||
+                                !command.excludes.is_empty() || command.policy != 0) {
+                                fail member_error(name, "hard link requires unfiltered exclusive extraction")
+                            }
+                            link = header.link.clone()
                         }
                     } else {
+                        if command.verbose { verbose_header(mut listing, header, command.numeric) }
                         escape_name(mut listing, header.path)
                         if header.kind is .Directory && !header.path.ends_with("/") {
                             listing.push_byte('/')
+                        }
+                        if command.verbose && (header.kind is .Symlink || header.kind is .Hardlink) {
+                            listing.push_str(if header.kind is .Symlink { " -> " } else { " link to " })
+                            escape_name(mut listing, header.link)
                         }
                         listing.push_byte(10)
                     }
                 },
                 .Data { at, len } => {
+                    if source_fd >= 0 && Platform.compare_bytes(source_fd, reader.buffer()[at..at + len]) != 0 {
+                        differs = true
+                        escape_name(mut listing, name)
+                        listing.push_str(": Contents differ\n")
+                        let _ = Platform.close(source_fd)
+                        source_fd = -1
+                    }
                     if output >= 0 { write_to(output, reader.buffer()[at..at + len])? }
                 },
                 .EntryEnd => {
+                    if source_fd >= 0 {
+                        let _ = Platform.close(source_fd)
+                        source_fd = -1
+                    }
+                    if !link.is_empty() {
+                        if Platform.link_member(state, name, link, hard) != 0 {
+                            fail member_error(name, "cannot publish link")
+                        }
+                        link = ""
+                    }
                     if output >= 0 {
-                        if Platform.commit_file(state) != 0 {
+                        if !command.stdout && Platform.commit_file(state, mode, mtime, command.policy, command.preserve, command.touch) != 0 {
                             fail member_error(name, "cannot publish file without overwriting")
                         }
                         output = -1
@@ -405,15 +835,6 @@ priv fn read_archive(input: i32, root: i32, extract: bool, gzip: bool)
                         } else if skip != 0 && Platform.seek(input, skip) != 0 {
                             fail .Io { message: "cannot seek over member" }
                         }
-                    } else if gzip {
-                        let skip = reader.skip_data()
-                        if skip > inflated.len() - position {
-                            fail .Io { message: "truncated member" }
-                        }
-                        if skip != 0 && output >= 0 {
-                            write_to(output, inflated.view_of()[position..position + skip])?
-                        }
-                        position += skip
                     }
                     break
                 },
@@ -427,17 +848,21 @@ priv fn read_archive(input: i32, root: i32, extract: bool, gzip: bool)
         if n == 0 { break }
     }
     reader.expect_end()?
+    if differs { fail .Different }
+    for i in 0..found.len() {
+        if found[i] == 0 { fail member_error(command.operands[i], "not found in archive") }
+    }
 }
 
 priv fn execute(command: Command)
     needs { Platform } fails { Error, tar.Error, std.Malformed }
 {
     if command.help {
-        write_to(1, "usage: btar -c|-t|-x [-z] -f ARCHIVE [-C DIRECTORY] [PATH ...]\nUse -f - for standard input or output. Creates POSIX ustar archives.\n")?
+        write_to(1, "usage: btar -c|-t|-x|-d|-r|-u|-A|--delete [-zavO] [-f ARCHIVE] [-C DIRECTORY] [PATH ...]\n--format=gnu|ustar|pax  --strip-components=N  --no-recursion\n--gzip --zstd -J/--xz --wildcards --exclude=PATTERN -T FILE -X FILE --null\n--overwrite --keep-old-files --skip-old-files -p -m --numeric-owner\nUse -f - for standard input or output.\n")?
         return
     }
     if command.version {
-        write_to(1, "btar 0.1.0\n")?
+        write_to(1, "btar 0.2.0\n")?
         return
     }
     let create = command.action == 'c'
@@ -450,16 +875,45 @@ priv fn execute(command: Command)
     if fd < 0 { fail .Io { message: "cannot open archive: ${command.archive}" } }
     defer { if named && fd >= 0 { let _ = Platform.close(fd) } }
     if create {
-        create_archive(command, root, fd)?
+        create_archive(command, root, fd, fd, [])?
+    } else if command.action != 'x' && command.action != 't' && command.action != 'd' {
+        edit_archive(fd, root, command)?
     } else {
-        read_archive(fd, root, command.action == 'x', command.gzip)?
+        let detected = if named && !command.gzip && !command.zstd && !command.use_xz { Platform.compressed(fd) } else { 0 }
+        let gzip = command.gzip || detected == 1
+        let zstd = command.zstd || detected == 2
+        let use_xz = command.use_xz || detected == 3
+        if use_xz || zstd || (gzip && command.action == 'x' && !command.stdout) {
+            // Validate every member before publishing any extracted file.
+            let spool = Platform.temporary()
+            if spool < 0 { fail .Io { message: "cannot create temporary archive" } }
+            defer { let _ = Platform.close(spool) }
+            if use_xz {
+                decode_xz(fd, spool)?
+            } else if zstd {
+                decode_zstd(fd, spool)?
+            } else {
+                let dec = decoder()
+                let buffer = Vec.filled<u8>(65536, 0)
+                let out: Vec<u8> = []
+                loop {
+                    inflate_next(fd, mut dec, mut buffer, mut out)?
+                    if out.len() == 0 { break }
+                    write_to(spool, out.view_of())?
+                }
+            }
+            if Platform.rewind(spool) != 0 { fail .Io { message: "cannot rewind temporary archive" } }
+            read_archive(spool, root, command, false)?
+        } else {
+            read_archive(fd, root, command, gzip)?
+        }
     }
     let closed = if named { Platform.close(fd) } else { 0 }
     fd = -1
     if closed != 0 { fail .Io { message: "closing archive failed" } }
 }
 
-priv fn command_line(raw_args: Vec<std.bytes.Bytes>) -> Command fails { Error, std.Malformed } {
+priv fn command_line(raw_args: Vec<std.bytes.Bytes>) -> Command needs { Platform } fails { Error, std.Malformed } {
     let args: Vec<str> = []
     for raw in raw_args {
         args.push(raw.to_str()?)
@@ -478,21 +932,22 @@ pub fn main() -> u8 {
     provide { std.sys.Host, Platform } {
         let args = provide { std.os.Argv } { std.os.args_bytes() }
         run(args) catch {
+            Error.Different => return 1,
             Error.Cli { message } => {
                 std.sys.Stdio.eprintln("btar: $message")
-                return 1
+                return 2
             },
             Error.Io { message } => {
                 std.sys.Stdio.eprintln("btar: $message")
-                return 1
+                return 2
             },
             std.Malformed { .. } => {
                 std.sys.Stdio.eprintln("btar: names must be valid UTF-8")
-                return 1
+                return 2
             },
             error => {
-                std.sys.Stdio.eprintln("btar: invalid archive or unsupported ustar field (${std.text.show(error)})")
-                return 1
+                std.sys.Stdio.eprintln("btar: invalid archive or unsupported tar field (${std.text.show(error)})")
+                return 2
             },
         }
         0

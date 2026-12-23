@@ -3,6 +3,8 @@
 
 import argparse
 import gzip
+import hashlib
+import random
 import io
 import os
 from pathlib import Path
@@ -137,11 +139,83 @@ class Cli(unittest.TestCase):
             self.reject("-xzf", "-", "-C", self.output, data=invalid)
             self.assertEqual(list(self.output.iterdir()), [])
 
-    def test_gzip_inflation_limit(self):
+    def test_large_single_member_and_corrupt_tail(self):
         compressor = zlib.compressobj(wbits=31)
-        zeroes = b"\x00" * (1024 * 1024)
-        data = b"".join(compressor.compress(zeroes) for _ in range(65)) + compressor.flush()
-        self.reject("-tzf", "-", data=data)
+        zeros = bytes(1024 * 1024)
+        header = tarfile.TarInfo("zeros")
+        header.size = 80 * len(zeros)
+        data = compressor.compress(header.tobuf())
+        data += b"".join(compressor.compress(zeros) for _ in range(80))
+        data += compressor.compress(bytes(1024)) + compressor.flush()
+        self.assertEqual(self.ok(CANDIDATE, "-tzf", "-", data=data), b"zeros\n")
+        self.reject("-xzf", "-", "-C", self.output, data=data[:-2])
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.ok(CANDIDATE, "-xzf", "-", "-C", self.output, data=data)
+        self.assertEqual((self.output / "zeros").stat().st_size, header.size)
+
+    def test_above_both_old_limits(self):
+        random_bytes = random.Random(1337)
+        expected = hashlib.sha256()
+        with (self.source / "data").open("wb") as stream:
+            for _ in range(76):
+                block = random_bytes.randbytes(1024 * 1024)
+                stream.write(block)
+                expected.update(block)
+        path = self.root / "large.tgz"
+        self.ok(CANDIDATE, "-caf", path, "-C", self.source, "data")
+        self.assertGreater(path.stat().st_size, 72 * 1024 * 1024)
+        self.assertEqual(self.ok(CANDIDATE, "-tf", path), b"data\n")
+        for reader in [GNU, CANDIDATE]:
+            self.ok(reader, "-xf", path, "-C", self.output)
+            with (self.output / "data").open("rb") as f:
+                self.assertEqual(hashlib.file_digest(f, "sha256").digest(), expected.digest())
+            (self.output / "data").unlink()
+
+    def test_selection_stdout_and_strip(self):
+        data = archive(("top/sub/one", tarfile.REGTYPE, b"A" * 65539),
+                       ("top/two", tarfile.REGTYPE, b"B"),
+                       ("top/sub/three", tarfile.REGTYPE, b"C"))
+        for args in [("-xOf", "-", "top/sub"), ("-tf", "-", "top/sub"),
+                     ("-tf", "-", "--exclude=sub"), ("-tvf", "-", "--numeric-owner"),
+                     ("-xOf", "-", "--wildcards", "top/*/one")]:
+            with self.subTest(args=args):
+                self.assertEqual(self.ok(CANDIDATE, *args, data=data), self.ok(GNU, *args, data=data))
+        self.reject("-tf", "-", "missing", data=data)
+        self.ok(CANDIDATE, "-xf", "-", "--strip-components=2", "-C", self.output, data=data)
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["one", "three"])
+        self.assertEqual((self.output / "one").read_bytes(), b"A" * 65539)
+
+    def test_new_formats_and_exclusions(self):
+        leaf = "a" * 160
+        (self.source / leaf).write_bytes(b"1")
+        (self.source / "drop.tmp").write_bytes(b"2")
+        for fmt in ("pax", "gnu", "posix"):
+            data = self.ok(CANDIDATE, "-c", "--format=" + fmt, "--exclude=*.tmp",
+                           "-C", self.source, leaf, "drop.tmp")
+            self.assertEqual(self.ok(GNU, "-tf", "-", data=data), leaf.encode() + b"\n")
+            self.assertEqual(self.ok(CANDIDATE, "-xO", data=data), b"1")
+
+    def test_skip_and_atomic_overwrite(self):
+        existing = self.output / "item"
+        existing.symlink_to(self.sentinel / "keep")
+        data = archive(("item", tarfile.REGTYPE, b"new"))
+        self.ok(CANDIDATE, "-xf", "-", "-C", self.output, "--skip-old-files", data=data)
+        self.assertTrue(existing.is_symlink())
+        self.ok(CANDIDATE, "-xf", "-", "-C", self.output, "--overwrite", data=data)
+        self.assertFalse(existing.is_symlink())
+        self.assertEqual(existing.read_bytes(), b"new")
+        self.assertEqual((self.sentinel / "keep").read_bytes(), b"sentinel")
+
+    def test_preserve_regular_metadata(self):
+        path = self.source / "tool"
+        path.write_bytes(b"data")
+        path.chmod(0o751)
+        os.utime(path, (1700000000, 1700000000))
+        data = self.ok(CANDIDATE, "-cf", "-", "-C", self.source, "tool")
+        self.ok(CANDIDATE, "-xpf", "-", "-C", self.output, data=data)
+        st = (self.output / "tool").stat()
+        self.assertEqual(st.st_mode & 0o777, 0o751)
+        self.assertEqual(st.st_mtime, 1700000000)
 
     def test_named_archive_and_dot_operand(self):
         (self.source / "a").write_bytes(b"abc")
@@ -296,6 +370,114 @@ class Cli(unittest.TestCase):
             for index, name in enumerate(files):
                 self.assertEqual(stream.getmember(name).mode, 0o600 + index)
                 self.assertEqual(stream.getmember(name).mtime, 1700000000 + index)
+
+    def test_relative_links_and_exclusive_hard_links(self):
+        (self.source / "original").write_bytes(b"bytes")
+        (self.source / "sym").symlink_to("original")
+        os.link(self.source / "original", self.source / "hard")
+        for writer, reader in ((CANDIDATE, GNU), (GNU, CANDIDATE)):
+            directory = self.output / writer.name
+            directory.mkdir()
+            data = self.ok(writer, "-cf", "-", "original", "sym", "hard", cwd=self.source)
+            self.assertEqual(self.ok(CANDIDATE, "-tvf", "-", data=data), self.ok(GNU, "-tvf", "-", data=data))
+            self.ok(reader, "-xf", "-", "-C", directory, data=data)
+            self.assertEqual(os.readlink(directory / "sym"), "original")
+            self.assertEqual((directory / "sym").read_bytes(), b"bytes")
+            self.assertTrue((directory / "original").samefile(directory / "hard"))
+
+    def test_hard_link_cannot_target_an_unselected_host_file(self):
+        (self.output / "victim").write_bytes(b"before")
+        data = archive(("victim", tarfile.REGTYPE, b"new"), ("alias", tarfile.LNKTYPE, "victim"))
+        self.reject("-xf", "-", "-C", self.output, "alias", data=data)
+        self.assertFalse((self.output / "alias").exists())
+        self.assertEqual((self.output / "victim").read_bytes(), b"before")
+
+    def test_standalone_codec_paths(self):
+        content = bytes(range(256)) * 17000
+        (self.source / "data").write_bytes(content)
+        for flag in ["--gzip", "--zstd", "--xz"]:
+            def standalone(args, data=None):
+                return subprocess.run([CANDIDATE, flag, *args], cwd=self.source,
+                                      env={**ENV, "PATH": "/nonexistent"}, input=data,
+                                      capture_output=True, check=True, timeout=30).stdout
+            data = standalone(["-cf", "-", "data"])
+            self.assertEqual(standalone(["-xOf", "-"], data), content)
+            self.reject(flag, "-tf", "-", data=data[:-4])
+
+    def test_zstd_interoperability(self):
+        (self.source / "file").write_bytes(b"example" * 2048)
+        for writer, reader in ((CANDIDATE, GNU), (GNU, CANDIDATE)):
+            data = self.ok(writer, "--zstd", "-cf", "-", "file", cwd=self.source)
+            self.assertEqual(self.ok(reader, "--zstd", "-xOf", "-", data=data), b"example" * 2048)
+
+    def test_compare_modes(self):
+        (self.source / "member").write_bytes(b"before")
+        path = self.root / "test.tar.gz"
+        self.ok(CANDIDATE, "-czf", path, "member", cwd=self.source)
+        self.ok(CANDIDATE, "-df", path, cwd=self.source)
+        st = (self.source / "member").stat()
+        (self.source / "member").write_bytes(b"edited")
+        os.utime(self.source / "member", ns=(st.st_atime_ns, st.st_mtime_ns))
+        changed = run(CANDIDATE, "--compare", "-f", path, cwd=self.source)
+        self.assertEqual(changed.returncode, 1)
+        self.assertIn(b"Contents differ", changed.stdout)
+        (self.source / "member").unlink()
+        self.assertEqual(run(CANDIDATE, "-df", path, cwd=self.source).returncode, 1)
+
+    def test_xz_interoperability(self):
+        content = b"example" * 2048
+        (self.source / "file").write_bytes(content)
+        for writer, reader in ((CANDIDATE, GNU), (GNU, CANDIDATE)):
+            data = self.ok(writer, "-cJf", "-", "file", cwd=self.source)
+            self.assertEqual(self.ok(reader, "-xJOf", "-", data=data), content)
+            path = self.root / "no-extension"
+            path.write_bytes(data)
+            self.assertEqual(self.ok(CANDIDATE, "-tf", path), b"file\n")
+
+    def test_lists_and_null_names(self):
+        for name in ("one", "two", "-n", "embedded\nnewline"):
+            (self.source / name).write_bytes(name.encode())
+        data = self.ok(CANDIDATE, "-cf", "-", "--null", "-T", "-", cwd=self.source,
+                       data=b"-n\0embedded\nnewline\0one")
+        self.assertEqual(self.ok(GNU, "-tf", "-", data=data), b"-n\nembedded\\nnewline\none\n")
+        (self.source / "paths").write_bytes(b"one\ntwo")
+        (self.source / "exclude").write_bytes(b"two\n")
+        data = self.ok(CANDIDATE, "-cf", "-", "-Tpaths", "-X", "exclude", cwd=self.source)
+        self.assertEqual(self.ok(GNU, "-tf", "-", data=data), b"one\n")
+
+    def test_edit_operations(self):
+        long_name = "p" * 140
+        path = self.root / "edit.tar"
+        other = self.root / "other.tar"
+        (self.source / long_name).write_bytes(b"X" * 90001)
+        (self.source / "two").write_bytes(b"Y")
+        (self.source / "three").write_bytes(b"Z")
+        self.ok(GNU, "--format=pax", "-cf", path, long_name, cwd=self.source)
+        self.ok(CANDIDATE, "-rf", path, "two", cwd=self.source)
+        self.ok(CANDIDATE, "-uf", path, "two", cwd=self.source)
+        self.assertEqual(self.ok(GNU, "-tf", path), (long_name + "\ntwo\n").encode())
+        (self.source / "two").write_bytes(b"new")
+        os.utime(self.source / "two", (2000000000, 2000000000))
+        self.ok(CANDIDATE, "--update", "-f", path, "two", cwd=self.source)
+        for reader in (GNU, CANDIDATE):
+            self.assertEqual(self.ok(reader, "-xOf", path, "two"), b"Ynew")
+        self.ok(GNU, "-cf", other, "three", cwd=self.source)
+        self.ok(CANDIDATE, "-Af", path, other)
+        self.ok(CANDIDATE, "--delete", "-f", path, "two")
+        self.assertEqual(self.ok(GNU, "-tf", path), (long_name + "\nthree\n").encode())
+        self.assertEqual(self.ok(GNU, "-xOf", path, long_name), b"X" * 90001)
+
+    def test_failed_edits_preserve_existing_archive(self):
+        path = self.root / "edit.tar"
+        data = archive(("file", tarfile.REGTYPE, b"keep"))
+        for content, args in [(data, ["--delete", "-f", path, "missing"]),
+                              (data, ["-rf", path, "missing"]),
+                              (data[:-9500], ["-rf", path, "src"]),
+                              (gzip.compress(data), ["-rf", path, "src"])]:
+            path.write_bytes(content)
+            self.reject(*args)
+            self.assertEqual(path.read_bytes(), content)
+            self.assertFalse(list(self.root.glob(".btar-stage-*")))
 
     def test_empty_archive_and_trailing_zero_blocks(self):
         data = bytes(512 * 5)

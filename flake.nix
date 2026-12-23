@@ -73,7 +73,7 @@
         in
         pkgs.stdenvNoCC.mkDerivation {
           pname = "blood-${name}";
-          version = "0.1.0";
+          version = if name == "tar" then "0.2.0" else "0.1.0";
           src = if external then upstream else ./src + "/${name}";
           nativeBuildInputs = [
             blood
@@ -95,6 +95,7 @@
             blood --db "$TMPDIR/db" build ${lib.optionalString external "b${name}.main"} --release ${
               lib.optionalString (name == "jq") "--opt 3 --lto thin"
             } -o "$out/bin/b${name}"
+            ${lib.optionalString (name == "tar") ''ln -s btar "$out/bin/tar"''}
           '';
           dontInstall = true;
         };
@@ -143,6 +144,8 @@
                 pkgs.python3
                 pkgs.gnutar
                 pkgs.gzip
+                pkgs.xz
+                pkgs.zstd
               ];
             }
             ''
@@ -175,6 +178,10 @@
           pkgs.jq
           pkgs.findutils
           pkgs.gnused
+          pkgs.gnutar
+          pkgs.gzip
+          pkgs.xz
+          pkgs.zstd
           pkgs.coreutils
         ];
 

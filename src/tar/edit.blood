@@ -1,0 +1,96 @@
+namespace btar
+
+// Retain original bytes, including local PAX and GNU extension records.
+// Global defaults could change the meaning of appended records.
+priv fn copy_members(input: i32, output: i32, command: Command, mut times: Vec<i64>)
+    needs { Platform } fails { Error, tar.Error }
+{
+    let opts = tar.Options.raw()
+    opts.max_global_bytes = 0
+    let reader = tar.Reader.with_options(opts)
+    let buffer = Vec.filled<u8>(16384, 0)
+    let start: u64 = 0
+    let keep = true
+    let found = Vec.filled<u8>(command.operands.len(), 0)
+    loop {
+        let chunk = buffer.items.slice_mut(0, buffer.len())
+        let n = read_into(input, mut chunk)?
+        if n == 0 { reader.finish() } else { reader.push(buffer.view_of()[0..n]) }
+        loop {
+            match reader.next()? {
+                .Entry { header } => {
+                    if command.action == 'D' {
+                        keep = !selected(command, header.path, mut found)?
+                    } else if command.action == 'u' {
+                        for i in 0..times.len() {
+                            if header.path == command.operands[i] && times[i] < header.mtime {
+                                times[i] = header.mtime
+                            }
+                        }
+                    }
+                },
+                .Data { .. } => {},
+                .EntryEnd => {
+                    let end = reader.offset()
+                    if keep && Platform.copy_span(input, output, start, end - start) != 0 {
+                        fail .Io { message: "cannot copy original archive member" }
+                    }
+                    start = end
+                },
+                .NeedMore => {
+                    let skip = reader.skip_data()
+                    if skip != 0 && Platform.seek(input, skip) != 0 {
+                        fail .Io { message: "archive seek failed" }
+                    }
+                    break
+                },
+                .End => break,
+            }
+        }
+        if n == 0 { break }
+    }
+    reader.expect_end()?
+    if command.action == 'D' {
+        for i in 0..found.len() {
+            if found[i] == 0 { fail member_error(command.operands[i], "not found in archive") }
+        }
+    }
+}
+
+priv fn edit_archive(input: i32, root: i32, command: Command)
+    needs { Platform } fails { Error, tar.Error, std.Malformed }
+{
+    let split: u64 = 0
+    for i in 0..command.archive.len() {
+        if command.archive.byte(i) == '/' { split = i + 1 }
+    }
+    let dir = if split == 0 { "." } else { command.archive[0..split].clone() }
+    let leaf = command.archive[split..command.archive.len()].clone()
+    let parent = Platform.directory(dir)
+    if parent < 0 { fail .Io { message: "cannot open archive directory" } }
+    defer { let _ = Platform.close(parent) }
+    let state = Platform.extract(parent)
+    if state == 0 { fail .Io { message: "cannot allocate archive edit state" } }
+    defer { Platform.end_extract(state) }
+    let output = Platform.edit_target(state, input, leaf)
+    if output < 0 { fail .Io { message: "cannot stage archive edit" } }
+    let times = Vec.filled<i64>(command.operands.len(), -1)
+    copy_members(input, output, command, mut times)?
+    if command.action == 'A' {
+        for path in command.operands {
+            let other = Platform.archive(path, 0)
+            if other < 0 { fail member_error(path, "cannot open input archive") }
+            defer { let _ = Platform.close(other) }
+            copy_members(other, output, command, mut times)?
+        }
+    }
+    if command.action == 'r' || command.action == 'u' {
+        create_archive(command, root, output, input, times)?
+    } else {
+        let end = Vec.filled<u8>(1024, 0)
+        write_to(output, end.view_of())?
+    }
+    if Platform.edit_finish(state, input) != 0 {
+        fail .Io { message: "cannot commit archive edit" }
+    }
+}
