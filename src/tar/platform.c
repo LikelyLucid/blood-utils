@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include <dirent.h>
 #include <errno.h>
@@ -114,7 +114,19 @@ int btar_archive(const unsigned char *bytes, size_t len, uint8_t create)
     return fd;
 }
 
-int btar_source(int root, const unsigned char *bytes, size_t len)
+// Reuse the archive identity throughout creation. Each source open fills
+// the remaining slots from the same stat used for the identity check.
+int btar_identity(int output, uint64_t *fields, size_t count)
+{
+    struct stat dst;
+    if (count != 6 || fstat(output, &dst))
+        return -1;
+    fields[0] = dst.st_dev;
+    fields[1] = dst.st_ino;
+    return 0;
+}
+
+int btar_source(int root, const unsigned char *bytes, size_t len, uint64_t *fields, size_t count)
 {
     char *path = path_string(bytes, len);
     if (!path)
@@ -127,49 +139,26 @@ int btar_source(int root, const unsigned char *bytes, size_t len)
             (S_ISDIR(before.st_mode) || S_ISREG(before.st_mode))) {
             fd = openat(root, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
             if (fd >= 0 && (fstat(fd, &opened) != 0 || before.st_dev != opened.st_dev ||
-                            before.st_ino != opened.st_ino ||
+                            before.st_ino != opened.st_ino || count != 6 ||
                             !(S_ISDIR(opened.st_mode) || S_ISREG(opened.st_mode)))) {
                 close(fd);
                 fd = -1;
+            }
+            if (fd >= 0) {
+                if (S_ISREG(opened.st_mode) && fields[0] == opened.st_dev && fields[1] == opened.st_ino) {
+                    close(fd);
+                    fd = -2;
+                } else {
+                    fields[2] = opened.st_size;
+                    fields[3] = opened.st_mode & 0777;
+                    fields[4] = opened.st_mtime;
+                    fields[5] = S_ISDIR(opened.st_mode) ? 1 : 0;
+                }
             }
         }
     }
     free(path);
     return fd;
-}
-
-int btar_kind(int fd)
-{
-    struct stat st;
-    if (fstat(fd, &st) != 0)
-        return -1;
-    return S_ISDIR(st.st_mode) ? 1 : S_ISREG(st.st_mode) ? 0 : -1;
-}
-
-int64_t btar_size(int fd)
-{
-    struct stat st;
-    return fstat(fd, &st) == 0 ? st.st_size : -1;
-}
-
-int64_t btar_mtime(int fd)
-{
-    struct stat st;
-    return fstat(fd, &st) == 0 ? st.st_mtime : -1;
-}
-
-int btar_mode(int fd)
-{
-    struct stat st;
-    return fstat(fd, &st) == 0 ? (int)(st.st_mode & 0777) : -1;
-}
-
-uint8_t btar_same_file(int left, int right)
-{
-    struct stat a, b;
-    return fstat(left, &a) == 0 && fstat(right, &b) == 0 &&
-        S_ISREG(a.st_mode) && S_ISREG(b.st_mode) &&
-        a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
 uint64_t btar_scan(int fd)
@@ -242,6 +231,7 @@ typedef struct {
     char stage_name[64];
     char *path;
     char *leaf;
+    char *parent_path;
 } Extract;
 
 static const char stage_prefix[] = ".btar-stage-";
@@ -291,11 +281,8 @@ static void clear_member(Extract *out)
         close(out->file);
         out->file = -1;
     }
-    if (out->parent >= 0) {
+    if (out->parent >= 0 && out->leaf)
         unlinkat(out->stage, "member", 0);
-        close(out->parent);
-        out->parent = -1;
-    }
     free(out->path);
     out->path = NULL;
     out->leaf = NULL;
@@ -305,6 +292,9 @@ void btar_end_extract(uint64_t state)
 {
     Extract *out = (Extract *)(uintptr_t)state;
     clear_member(out);
+    if (out->parent >= 0)
+        close(out->parent);
+    free(out->parent_path);
     if (out->stage >= 0) {
         close(out->stage);
         unlinkat(out->root, out->stage_name, AT_REMOVEDIR);
@@ -340,10 +330,21 @@ int btar_extract_file(uint64_t state, const unsigned char *bytes, size_t len)
     if (stage_directory(out) != 0)
         return -1;
 
-    out->parent = slash ? descend(out->root, out->path, 1, 0)
-                        : fcntl(out->root, F_DUPFD_CLOEXEC, 3);
-    if (out->parent < 0)
-        return -1;
+    // Reuse only an exact parent match. descend tokenizes its input in place.
+    const char *parent = slash ? out->path : ".";
+    if (!out->parent_path || strcmp(parent, out->parent_path)) {
+        if (out->parent >= 0)
+            close(out->parent);
+        out->parent = -1;
+        free(out->parent_path);
+        out->parent_path = strdup(parent);
+        if (!out->parent_path)
+            return -1;
+        out->parent = slash ? descend(out->root, out->path, 1, 0)
+                            : fcntl(out->root, F_DUPFD_CLOEXEC, 3);
+        if (out->parent < 0)
+            return -1;
+    }
 
     out->file = openat(out->stage, "member",
                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -355,7 +356,39 @@ int btar_commit_file(uint64_t state)
     Extract *out = (Extract *)(uintptr_t)state;
     const int result = close(out->file);
     out->file = -1;
-    int published = result < 0 ? -1 : linkat(out->stage, "member", out->parent, out->leaf, 0);
+    int published = -1;
+    if (result == 0) {
+        published = renameat2(out->stage, "member", out->parent, out->leaf, RENAME_NOREPLACE);
+        if (published == 0)
+            out->leaf = NULL;
+        else if (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)
+            published = linkat(out->stage, "member", out->parent, out->leaf, 0);
+    }
     clear_member(out);
     return published;
+}
+
+#include <sys/sendfile.h>
+
+// A short transfer leaves both descriptor offsets ready for buffered fallback.
+uint64_t btar_transfer(int input, int output, uint64_t count)
+{
+    uint64_t sent = 0;
+    while (sent < count) {
+        ssize_t n = sendfile(output, input, NULL, count - sent > 0x7ffff000 ? 0x7ffff000 : count - sent);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        sent += n;
+    }
+    return sent;
+}
+
+int btar_seek(int input, uint64_t count)
+{
+    struct stat st;
+    if (!count && (fstat(input, &st) || !S_ISREG(st.st_mode)))
+        return -1;
+    return count > INT64_MAX || lseek(input, (off_t)count, SEEK_CUR) < 0 ? -1 : 0;
 }

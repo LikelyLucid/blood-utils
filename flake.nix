@@ -87,7 +87,7 @@
             export BLOOD_JOBS=2 BLOOD_THREADS=2 BLOOD_JOBSERVER=off BLOOD_DAEMON=0
             export BLOOD_CPU=x86-64-v3
             mkdir -p "$out/bin"
-            ${lib.optionalString (name == "sed") ''
+            ${lib.optionalString (name == "sed" || name == "tar") ''
               clang -O2 -fPIE -c ${./src/sed/static-glibc.c} -o "$TMPDIR/shim.o"
               export BLOOD_DIRECT_LD=0 BLOOD_LTO=off
               export NIX_CFLAGS_LINK="-static-pie -L${pkgs.glibc.static}/lib -Wl,--wrap=dlsym $TMPDIR/shim.o"

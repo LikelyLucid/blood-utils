@@ -459,14 +459,19 @@ priv fn begin_entry_slow(mut w: Writer, h: Header, mut out: Vec<u8>) fails { Err
 /// allocating or copying it. The caller must send the returned bytes before
 /// emitting the next piece of the archive.
 pub fn Writer.pass_data(mut w: Writer, chunk: [u8]) -> [u8] fails { Error } {
+    w.account_data(chunk.len())?
+    chunk
+}
+
+/// Account for bytes successfully transferred directly between descriptors.
+pub fn Writer.account_data(mut w: Writer, count: u64) fails { Error } {
     match w.state {
         .InEntry { declared, written, pad } => {
-            if chunk.len() > declared - written {
-                fail Error.EntryOverrun { declared, written: written + chunk.len() }
+            if count > declared - written {
+                fail Error.EntryOverrun { declared, written: written + count }
             }
-            w.state = .InEntry { declared, written: written + chunk.len(), pad }
-            w.bytes_written += chunk.len()
-            chunk
+            w.state = .InEntry { declared, written: written + count, pad }
+            w.bytes_written += count
         },
         .Idle => fail Error.WrongState { at: w.bytes_written },
     }

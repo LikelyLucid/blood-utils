@@ -20,7 +20,7 @@ ENV = {**os.environ, "LC_ALL": "C"}
 ENV.pop("TAR_OPTIONS", None)
 ENV.pop("GZIP", None)
 ENV.pop("QUOTING_STYLE", None)
-OPERATIONS = ("create", "list", "extract")
+OPERATIONS = ("create", "list", "extract", "create-file")
 CODECS = ("plain", "gzip")
 TOOLS = ("blood", "gnu")
 FIXED_MTIME = 1_700_000_000
@@ -67,7 +67,7 @@ def inventory(tree):
 
 def commands(binary, baseline, operation, codec):
     compression = ["-z"] if codec == "gzip" else []
-    if operation == "create":
+    if operation in ("create", "create-file"):
         return {
             "blood": [binary, *compression, "-cf", "-", "tree"],
             "gnu": [baseline, *compression, "--format=ustar", "-cf", "-", "tree"],
@@ -124,10 +124,17 @@ def measure(root, binary, baseline, size, codec, pairs, warmups):
             order = TOOLS if pair % 2 == 0 else tuple(reversed(TOOLS))
             for position, tool in enumerate(order):
                 prepare_output(root, operation)
+                # Keep the original null-sink test. GNU tar can elide payload
+                # reads there, so also time the same command writing a real file.
+                target = root / "timed-output"
+                stream = target.open("wb") if operation == "create-file" else None
                 start = time.perf_counter_ns()
                 # A timeout uses Python's polling wait on this host and quantizes short samples.
-                subprocess.run(variants[tool], cwd=root, env=ENV, check=True, stdout=subprocess.DEVNULL)
+                subprocess.run(variants[tool], cwd=root, env=ENV, check=True, stdout=stream or subprocess.DEVNULL)
                 elapsed = time.perf_counter_ns() - start
+                if stream is not None:
+                    stream.close()
+                    target.unlink()
                 if pair >= 0:
                     rows.append({
                         "size": size, "codec": codec, "operation": operation, "pair": pair + 1,

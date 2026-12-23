@@ -3,16 +3,14 @@ namespace btar
 extern service Platform {
     fn directory(path: [u8]) -> i32 = "btar_directory"
     fn archive(path: [u8], create: u8) -> i32 = "btar_archive"
-    fn source(root: i32, name: [u8]) -> i32 = "btar_source"
-    fn kind(fd: i32) -> i32 = "btar_kind"
-    fn size(fd: i32) -> i64 = "btar_size"
-    fn mtime(fd: i32) -> i64 = "btar_mtime"
-    fn mode(fd: i32) -> i32 = "btar_mode"
-    fn same_file(left: i32, right: i32) -> u8 = "btar_same_file"
+    fn source(root: i32, name: [u8], mut fields: [u64]) -> i32 = "btar_source"
+    fn identity(output: i32, mut fields: [u64]) -> i32 = "btar_identity"
     fn scan(fd: i32) -> u64 = "btar_scan"
     fn next_name(scan: u64, mut name: [u8]) -> i32 = "btar_next"
     fn end_scan(scan: u64) -> () = "btar_end_scan"
     fn close(fd: i32) -> i32 = "btar_close"
+    fn transfer(input: i32, output: i32, count: u64) -> u64 = "btar_transfer"
+    fn seek(input: i32, count: u64) -> i32 = "btar_seek"
     fn read(fd: i32, mut buffer: [u8]) -> i32 = "btar_read"
     fn write(fd: i32, buffer: [u8]) -> i32 = "btar_write"
     fn extract(root: i32) -> u64 = "btar_extract"
@@ -148,6 +146,7 @@ priv fn read_into(fd: i32, mut buffer: [u8]) -> u64 needs { Platform } fails { E
 }
 
 priv struct Sink {
+    fields: Vec<u64>,
     fd: i32,
     gzip: bool,
     pending: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -182,8 +181,9 @@ priv fn read_gzip(input: i32, mut buffer: Vec<u8>) -> Vec<u8>
     }
 }
 
-priv fn source(root: i32, name: str) -> i32 needs { Platform } fails { Error } {
-    let fd = Platform.source(root, name)
+priv fn source(root: i32, name: str, mut sink: Sink) -> i32 needs { Platform } fails { Error } {
+    let fd = Platform.source(root, name, mut sink.fields.items.slice_mut(0, 6))
+    if fd == -2 { fail .Io { message: "output archive is also an input: $name" } }
     if fd < 0 { fail .Io { message: "cannot open regular file or directory: $name" } }
     fd
 }
@@ -191,24 +191,16 @@ priv fn source(root: i32, name: str) -> i32 needs { Platform } fails { Error } {
 priv fn add_entry(fd: i32, name: str, mut sink: Sink, mut writer: tar.Writer, mut buffer: Vec<u8>)
     needs { Platform } fails { Error, tar.Error, std.Malformed }
 {
-    if Platform.same_file(fd, sink.fd) != 0 {
-        fail .Io { message: "output archive is also an input: $name" }
-    }
-    let kind = Platform.kind(fd)
-    let mode = Platform.mode(fd)
-    let mtime = Platform.mtime(fd)
-    if kind < 0 || mode < 0 || mtime < 0 {
-        fail .Io { message: "cannot represent source metadata: $name" }
-    }
+    // Consume this entry's metadata before opening any children.
+    let kind = sink.fields[5]
+    if sink.fields[4].to_i64() < 0 { fail .Io { message: "cannot represent source metadata: $name" } }
     let header = if kind == 1 {
         tar.Header.dir(name)
     } else {
-        let size = Platform.size(fd)
-        if size < 0 { fail .Io { message: "cannot read size: $name" } }
-        tar.Header.file(name, size.to_u64())
+        tar.Header.file(name, sink.fields[2])
     }
-    header.mode = mode.to_u32()
-    header.mtime = mtime
+    header.mode = sink.fields[3].to_u32()
+    header.mtime = sink.fields[4].to_i64()
     let frame: Vec<u8> = []
     if header.size == 0 {
         writer.write_entry(header, [], mut frame)?
@@ -217,6 +209,11 @@ priv fn add_entry(fd: i32, name: str, mut sink: Sink, mut writer: tar.Writer, mu
         emit(mut sink, frame)?
         frame.clear()
         let remaining = header.size
+        if !sink.gzip && remaining >= 8192 {
+            let sent = Platform.transfer(fd, sink.fd, remaining)
+            writer.account_data(sent)?
+            remaining -= sent
+        }
         while remaining > 0 {
             let capacity = std.num.min(remaining, buffer.len())
             let chunk = buffer.items.slice_mut(0, capacity)
@@ -242,7 +239,7 @@ priv fn add_entry(fd: i32, name: str, mut sink: Sink, mut writer: tar.Writer, mu
                 fail .Io { message: "backslash in input member name" }
             }
             let path = "$name/$leaf"
-            let child = source(fd, leaf)?
+            let child = source(fd, leaf, mut sink)?
             defer { let _ = Platform.close(child) }
             add_entry(child, path, mut sink, mut writer, mut buffer)?
         }
@@ -260,11 +257,11 @@ priv fn add_operand(root: i32, path: str, mut sink: Sink, mut writer: tar.Writer
         if part == ".." { fail .Io { message: "unsafe input path: $path" } }
         if !part.is_empty() && part != "." { parts.push(part.clone()) }
     }
-    let fd = source(root, ".")?
+    let fd = source(root, ".", mut sink)?
     defer { let _ = Platform.close(fd) }
     let name = if path == "." || parts.is_empty() { "." } else { std.text.join(parts, "/") }
     for part in parts {
-        let next = source(fd, part)?
+        let next = source(fd, part, mut sink)?
         let _ = Platform.close(fd)
         fd = next
     }
@@ -275,7 +272,10 @@ priv fn create_archive(command: Command, root: i32, output: i32)
     needs { Platform } fails { Error, tar.Error, std.Malformed }
 {
     let writer = tar.Writer.for_format(.Ustar, tar.Options.raw())
-    let sink = Sink { fd: output, gzip: command.gzip }
+    let sink = Sink { fd: output, gzip: command.gzip, fields: Vec.filled<u64>(6, 0) }
+    if Platform.identity(output, mut sink.fields.items.slice_mut(0, 6)) != 0 {
+        fail .Io { message: "cannot inspect output archive" }
+    }
     let buffer = Vec.filled<u8>(65536, 0)
     for path in command.operands {
         add_operand(root, path, mut sink, mut writer, mut buffer)?
@@ -338,17 +338,19 @@ priv fn read_archive(input: i32, root: i32, extract: bool, gzip: bool)
     let output: i32 = -1
     let name = ""
     let buffer = Vec.filled<u8>(65536, 0)
+    let seekable = !gzip && Platform.seek(input, 0) == 0
+    let block = if seekable || gzip { 4096u64 } else { buffer.len() }
     let inflated = if gzip { read_gzip(input, mut buffer)? } else { [] }
     let position: u64 = 0
     let listing = std.bytes.Bytes.new()
     loop {
         let n: u64 = 0
         if gzip {
-            n = std.num.min(buffer.len(), inflated.len() - position)
+            n = std.num.min(block, inflated.len() - position)
             if n != 0 { reader.push(inflated.view_of()[position..position + n]) }
             position += n
         } else {
-            let chunk = buffer.items.slice_mut(0, buffer.len())
+            let chunk = buffer.items.slice_mut(0, block)
             n = read_into(input, mut chunk)?
             if n != 0 { reader.push(buffer.view_of()[0..n]) }
         }
@@ -387,7 +389,35 @@ priv fn read_archive(input: i32, root: i32, extract: bool, gzip: bool)
                         output = -1
                     }
                 },
-                .NeedMore | .End => break,
+                .NeedMore => {
+                    if seekable {
+                        let skip = reader.skip_data()
+                        if skip != 0 && output >= 0 {
+                            let remaining = skip - Platform.transfer(input, output, skip)
+                            while remaining != 0 {
+                                let cap = std.num.min(remaining, buffer.len())
+                                let chunk = buffer.items.slice_mut(0, cap)
+                                let got = read_into(input, mut chunk)?
+                                if got == 0 { fail .Io { message: "truncated member" } }
+                                write_to(output, buffer.view_of()[0..got])?
+                                remaining -= got
+                            }
+                        } else if skip != 0 && Platform.seek(input, skip) != 0 {
+                            fail .Io { message: "cannot seek over member" }
+                        }
+                    } else if gzip {
+                        let skip = reader.skip_data()
+                        if skip > inflated.len() - position {
+                            fail .Io { message: "truncated member" }
+                        }
+                        if skip != 0 && output >= 0 {
+                            write_to(output, inflated.view_of()[position..position + skip])?
+                        }
+                        position += skip
+                    }
+                    break
+                },
+                .End => break,
             }
         }
         if !listing.is_empty() {

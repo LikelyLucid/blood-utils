@@ -247,6 +247,56 @@ class Cli(unittest.TestCase):
         self.reject("-xf", "-", "-C", self.output, data=data)
         self.assertEqual((self.output / "existing").read_bytes(), b"sentinel")
 
+    def test_large_payload_boundaries_and_following_header(self):
+        for size in (3583, 3584, 3585, 8192, 65537, 1048579):
+            payload = (bytes(range(256)) * (size // 256 + 1))[:size]
+            data = archive(("first", tarfile.REGTYPE, payload),
+                           ("last", tarfile.REGTYPE, b"end"))
+            for compressed in (False, True):
+                path = self.root / "archive"
+                path.write_bytes(gzip.compress(data) if compressed else data)
+                args = ["-z"] if compressed else []
+                self.assertEqual(self.ok(CANDIDATE, *args, "-tf", path), b"first\nlast\n")
+                self.ok(CANDIDATE, *args, "-xf", path, "-C", self.output)
+                for name, expected in (("first", payload), ("last", b"end")):
+                    member = self.output / name
+                    self.assertEqual(member.read_bytes(), expected)
+                    member.unlink()
+
+    def test_truncated_large_named_member(self):
+        data = archive(("partial", tarfile.REGTYPE, b"x" * 131072))[:90000]
+        for compressed in (False, True):
+            path = self.root / "archive"
+            path.write_bytes(gzip.compress(data) if compressed else data)
+            args = ["-z"] if compressed else []
+            self.reject(*args, "-tf", path)
+            self.reject(*args, "-xf", path, "-C", self.output)
+            self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_append_descriptor_forces_buffered_creation(self):
+        payload = bytes(range(256)) * 1025
+        (self.source / "large").write_bytes(payload)
+        path = self.root / "stream"
+        with path.open("ab") as stream:
+            subprocess.run([CANDIDATE, "-cf", "-", "large"], stdout=stream,
+                           cwd=self.source, env=ENV, check=True, timeout=20)
+        self.assertEqual(self.ok(GNU, "-xOf", path, "large"), payload)
+
+    def test_creation_rejects_output_inside_input_tree(self):
+        self.reject("-cf", self.source / "inside.tar", "src")
+
+    def test_entry_metadata_survives_recursive_walk(self):
+        files = self.make_tree()
+        for index, name in enumerate(files):
+            path = self.source / name
+            path.chmod(0o600 + index)
+            os.utime(path, (1700000000, 1700000000 + index))
+        data = self.ok(CANDIDATE, "-cf", "-", "tree", cwd=self.source)
+        with tarfile.open(fileobj=io.BytesIO(data)) as stream:
+            for index, name in enumerate(files):
+                self.assertEqual(stream.getmember(name).mode, 0o600 + index)
+                self.assertEqual(stream.getmember(name).mtime, 1700000000 + index)
+
     def test_empty_archive_and_trailing_zero_blocks(self):
         data = bytes(512 * 5)
         self.assertEqual(self.ok(CANDIDATE, "-tf", "-", data=data), b"")

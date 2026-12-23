@@ -34,7 +34,7 @@ payloads stream in bounded chunks.
   padding have passed validation. Each publication is exclusive. Existing real
   directories are reusable. Absolute and parent-traversing member paths, links,
   devices, FIFOs, duplicate members, and other unsupported entries are refused.
-  The destination filesystem must support hard links for staged publication.
+  Publication uses renameat2 with RENAME_NOREPLACE or an exclusive hard link.
   The top-level prefix `.btar-stage-` is reserved for staging.
 - A malformed archive returns an error. Completed files and created directories
   can remain after a later failure. Gzip is validated before tar extraction begins.
@@ -62,8 +62,8 @@ CLI's scope. Unsupported flags fail.
 Use Blood 0.0.19 with its standard library store and a Clang 16+ toolchain. The
 package includes the tar codec from anomalyco/blood v0.0.19 under its MIT license.
 Source builds require no download of a separate Blood package. Build and tests
-were verified on Linux x86-64 with Clang 21.1.8. The filesystem layer uses POSIX
-interfaces. macOS and Linux arm64 builds still need verification.
+were verified on Linux x86-64 with Clang 21.1.8. The filesystem layer uses Linux sendfile and POSIX
+interfaces. The Nix package uses static PIE linkage. Other targets are unverified.
 
 ```sh
 ./build.sh

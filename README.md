@@ -80,3 +80,5 @@ Run `nix run github:LikelyLucid/blood-utils#tar -- -tf archive.tar` or build
 package. Extraction refuses overwrites, links and special entries. Use a fresh
 directory under your control. Gzip mode caps uncompressed archives at 64 MiB.
 Read the [format and extraction limits](src/tar/README.md) before use.
+
+See the [tar benchmark results](docs/tar-performance.md) for timing and output details.
