@@ -1,6 +1,6 @@
 # Working on blood-utils
 
-This repository packages twelve Linux CLI tools. The default flake bundle uses a
+The default bundle contains twelve Linux CLI tools. The default flake bundle uses a
 `b` prefix so that a benchmark can still find its reference executable.
 
 ## Build and verify
@@ -27,3 +27,7 @@ Use [the benchmark skill](.agents/skills/benchmark/SKILL.md) for performance
 claims. It also works as a manual guide for agents without skill discovery.
 Keep measurements in `measurements/`. Publish only reviewed synthetic fixtures
 and portable commands. Do not install the unprefixed bundle globally to run tests.
+
+The separate tar package lives in `src/tar`. Keep it outside both bundles.
+Run `nix flake check` for GNU interoperability and extraction rejection tests.
+Use the tar section of the benchmark skill for archive workloads.

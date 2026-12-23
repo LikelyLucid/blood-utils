@@ -72,3 +72,11 @@ benchmark in `bench/` isolates the head scan. For the full comparison workflow,
 see [AGENTS.md](AGENTS.md) and the [benchmark skill](.agents/skills/benchmark/SKILL.md).
 Performance depends on CPU, input, output destination and process startup.
 Hardware counters may require host support.
+
+## Optional tar package
+
+Run `nix run github:LikelyLucid/blood-utils#tar -- -tf archive.tar` or build
+`nix build .#tar` for `result/bin/btar`. Both bundles exclude this experimental
+package. Extraction refuses overwrites, links and special entries. Use a fresh
+directory under your control. Gzip mode caps uncompressed archives at 64 MiB.
+Read the [format and extraction limits](src/tar/README.md) before use.

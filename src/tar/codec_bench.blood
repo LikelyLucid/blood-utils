@@ -1,0 +1,49 @@
+namespace btar
+
+priv const BENCH_MEMBERS: u64 = 32
+priv const BENCH_BYTES: u64 = 1537
+
+priv fn sample_archive() -> Vec<u8> fails { tar.Error } {
+    let archive: Vec<u8> = []
+    let writer = tar.Writer.for_format(.Ustar, tar.Options.standard())
+    let payload = Vec.filled<u8>(BENCH_BYTES, 65)
+    for i in 0..BENCH_MEMBERS {
+        let path = "files/part-$i"
+        writer.write_entry(tar.Header.file(path, BENCH_BYTES), payload, mut archive)?
+    }
+    tar.Writer.finish(move writer, mut archive)?
+    archive
+}
+
+priv fn scan_archive(archive: [u8]) -> u64 fails { tar.Error } {
+    let reader = tar.Reader.with_options(tar.Options.raw())
+    reader.push(archive)
+    reader.finish()
+    let total: u64 = 0
+    loop {
+        match reader.next()? {
+            .Entry { header } => { total += header.path.len() },
+            .Data { len, .. } => { total += len },
+            .EntryEnd => {},
+            .NeedMore | .End => break,
+        }
+    }
+    reader.expect_end()?
+    total
+}
+
+pub fn bench_scan_ustar(mut b: std.perf.Bencher) -> u64 {
+    let archive = sample_archive() ?? []
+    let count: u64 = 0
+    while b.step() {
+        count = (scan_archive(archive) ?? 0u64).black_box()
+    }
+    count
+}
+
+test "ustar codec benchmark fixture reaches every member" {
+    let archive = sample_archive() ?? []
+    let actual = scan_archive(archive) ?? 0u64
+    let expected: u64 = BENCH_MEMBERS * BENCH_BYTES + 10 * 12 + 22 * 13
+    assert(actual == expected)
+}

@@ -72,3 +72,23 @@ sizes, repeated timings, profiler verdicts and any parity gaps. Use separate
 training and holdout inputs for PGO. Investigate inconsistent trials, p95 or
 memory regressions before promoting a candidate. Stop when further variants
 fail to reproduce a gain. Report the best measured variant and uncertainty.
+
+## Optional tar package
+
+Run these separately from the twelve bundled tools in the development shell.
+Check that `tar --version` identifies GNU tar and that gzip is available.
+
+```sh
+nix flake check
+nix build .#tar -o measurements/tar
+root=$PWD
+cd src/tar
+blood bench --hw --samples 20 --warmup-ms 100 --min-ms 100 -k scan_ustar
+python3 bench.py "$root/measurements/tar/bin/btar" --gnu "$(command -v tar)" \
+  --profile --evidence "$root/measurements/tar-run-1"
+```
+
+Repeat with a fresh evidence directory for each build and trial. Compare
+creation, listing and extraction separately. Check extracted file hashes and
+report compressed sizes alongside timings. Keep synthetic inputs within the
+documented gzip limits.

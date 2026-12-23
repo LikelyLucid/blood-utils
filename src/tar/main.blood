@@ -1,0 +1,470 @@
+namespace btar
+
+extern service Platform {
+    fn directory(path: [u8]) -> i32 = "btar_directory"
+    fn archive(path: [u8], create: u8) -> i32 = "btar_archive"
+    fn source(root: i32, name: [u8]) -> i32 = "btar_source"
+    fn kind(fd: i32) -> i32 = "btar_kind"
+    fn size(fd: i32) -> i64 = "btar_size"
+    fn mtime(fd: i32) -> i64 = "btar_mtime"
+    fn mode(fd: i32) -> i32 = "btar_mode"
+    fn same_file(left: i32, right: i32) -> u8 = "btar_same_file"
+    fn scan(fd: i32) -> u64 = "btar_scan"
+    fn next_name(scan: u64, mut name: [u8]) -> i32 = "btar_next"
+    fn end_scan(scan: u64) -> () = "btar_end_scan"
+    fn close(fd: i32) -> i32 = "btar_close"
+    fn read(fd: i32, mut buffer: [u8]) -> i32 = "btar_read"
+    fn write(fd: i32, buffer: [u8]) -> i32 = "btar_write"
+    fn extract(root: i32) -> u64 = "btar_extract"
+    fn end_extract(state: u64) -> () = "btar_end_extract"
+    fn extract_dir(root: i32, path: [u8]) -> i32 = "btar_extract_dir"
+    fn extract_file(state: u64, path: [u8]) -> i32 = "btar_extract_file"
+    fn commit_file(state: u64) -> i32 = "btar_commit_file"
+}
+
+priv enum Error { Cli { message: str }, Io { message: str } }
+
+priv struct Command {
+    action: u8 = 0,
+    archive: str = "",
+    directory: str = "",
+    operands: Vec<str> = [],
+    help: bool = false,
+    version: bool = false,
+    ustar_option: bool = false,
+    gzip: bool = false,
+}
+
+priv const GZIP_TAR_LIMIT: u64 = 67_108_864
+priv const GZIP_INPUT_LIMIT: u64 = 75_497_472
+
+priv fn set_action(mut command: Command, action: u8) fails { Error } {
+    if command.action != 0 {
+        fail .Cli { message: "select one operation" }
+    }
+    command.action = action
+}
+
+priv fn set_value(mut command: Command, key: u8, value: str) fails { Error } {
+    if value.is_empty() {
+        fail .Cli { message: "empty option value" }
+    }
+    if key == 'f' {
+        if !command.archive.is_empty() { fail .Cli { message: "repeated -f" } }
+        command.archive = value.clone()
+    } else {
+        if !command.directory.is_empty() { fail .Cli { message: "repeated -C" } }
+        command.directory = value.clone()
+    }
+}
+
+priv fn parse(args: Vec<str>) -> Command fails { Error } {
+    let command = Command {}
+    let index: u64 = 0
+    let options = true
+    while index < args.len() {
+        let arg = args[index]
+        let first = index == 0
+        index += 1
+        if options && arg == "--" {
+            options = false
+        } else if options && arg.starts_with("--") {
+            match arg {
+                "--create" => set_action(mut command, 'c')?,
+                "--list" => set_action(mut command, 't')?,
+                "--extract" => set_action(mut command, 'x')?,
+                "--help" => { command.help = true },
+                "--version" => { command.version = true },
+                "--gzip" => { command.gzip = true },
+                "--format=ustar" => { command.ustar_option = true },
+                "--file" | "--directory" => {
+                    if index == args.len() { fail .Cli { message: "missing value for $arg" } }
+                    set_value(mut command, if arg == "--file" { 'f' } else { 'C' }, args[index])?
+                    index += 1
+                },
+                _ => {
+                    if arg.starts_with("--file=") {
+                        set_value(mut command, 'f', arg[7..arg.len()].clone())?
+                    } else if arg.starts_with("--directory=") {
+                        set_value(mut command, 'C', arg[12..arg.len()].clone())?
+                    } else {
+                        fail .Cli { message: "unsupported option $arg" }
+                    }
+                },
+            }
+        } else if options && (first || (arg.len() > 1 && arg.starts_with("-"))) {
+            let short = arg.starts_with("-")
+            let position: u64 = if short { 1 } else { 0 }
+            while position < arg.len() {
+                let flag = arg.byte(position)
+                position += 1
+                match flag {
+                    'c' | 't' | 'x' => set_action(mut command, flag)?,
+                    'z' => { command.gzip = true },
+                    'f' | 'C' => {
+                        if short && position < arg.len() {
+                            let value = arg[position..arg.len()].clone()
+                            set_value(mut command, flag, value)?
+                            break
+                        }
+                        if index == args.len() { fail .Cli { message: "missing -f or -C value" } }
+                        set_value(mut command, flag, args[index])?
+                        index += 1
+                    },
+                    _ => fail .Cli { message: "unsupported option in $arg" },
+                }
+            }
+        } else {
+            command.operands.push(arg.clone())
+        }
+    }
+    if command.help || command.version { return command }
+    if command.action == 0 || command.archive.is_empty() {
+        fail .Cli { message: "operation and -f ARCHIVE are required" }
+    }
+    if command.action == 'c' && command.operands.is_empty() {
+        fail .Cli { message: "create requires at least one path" }
+    }
+    if command.action != 'c' && (!command.operands.is_empty() || command.ustar_option) {
+        fail .Cli { message: "member selection and read format overrides are unsupported" }
+    }
+    if command.action == 't' && !command.directory.is_empty() {
+        fail .Cli { message: "-C is only supported for create or extract" }
+    }
+    if command.directory.is_empty() { command.directory = "." }
+    command
+}
+
+priv fn write_to(fd: i32, data: [u8]) needs { Platform } fails { Error } {
+    if Platform.write(fd, data) != 0 {
+        fail .Io { message: "write failed" }
+    }
+}
+
+priv fn read_into(fd: i32, mut buffer: [u8]) -> u64 needs { Platform } fails { Error } {
+    let n = Platform.read(fd, mut buffer)
+    if n < 0 { fail .Io { message: "read failed" } }
+    n.to_u64()
+}
+
+priv struct Sink {
+    fd: i32,
+    gzip: bool,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn emit(mut sink: Sink, data: [u8]) needs { Platform } fails { Error } {
+    if sink.gzip {
+        if data.len > GZIP_TAR_LIMIT - sink.pending.len() {
+            fail .Io { message: "gzip tar stream exceeds 64 MiB" }
+        }
+        sink.pending.push_bytes(data)
+    } else {
+        write_to(sink.fd, data)?
+    }
+}
+
+priv fn read_gzip(input: i32, mut buffer: Vec<u8>) -> Vec<u8>
+    needs { Platform } fails { Error }
+{
+    let encoded = std.bytes.Bytes.new()
+    loop {
+        let chunk = buffer.items.slice_mut(0, buffer.len())
+        let n = read_into(input, mut chunk)?
+        if n == 0 { break }
+        if n > GZIP_INPUT_LIMIT - encoded.len() {
+            fail .Io { message: "gzip input exceeds 72 MiB" }
+        }
+        encoded.push_bytes(buffer.view_of()[0..n])
+    }
+    std.compress.gzip.decompress(encoded.view_of(), GZIP_TAR_LIMIT) catch {
+        error => fail .Io { message: "gzip rejected: ${std.text.show(error)}" },
+    }
+}
+
+priv fn source(root: i32, name: str) -> i32 needs { Platform } fails { Error } {
+    let fd = Platform.source(root, name)
+    if fd < 0 { fail .Io { message: "cannot open regular file or directory: $name" } }
+    fd
+}
+
+priv fn add_entry(fd: i32, name: str, mut sink: Sink, mut writer: tar.Writer, mut buffer: Vec<u8>)
+    needs { Platform } fails { Error, tar.Error, std.Malformed }
+{
+    if Platform.same_file(fd, sink.fd) != 0 {
+        fail .Io { message: "output archive is also an input: $name" }
+    }
+    let kind = Platform.kind(fd)
+    let mode = Platform.mode(fd)
+    let mtime = Platform.mtime(fd)
+    if kind < 0 || mode < 0 || mtime < 0 {
+        fail .Io { message: "cannot represent source metadata: $name" }
+    }
+    let header = if kind == 1 {
+        tar.Header.dir(name)
+    } else {
+        let size = Platform.size(fd)
+        if size < 0 { fail .Io { message: "cannot read size: $name" } }
+        tar.Header.file(name, size.to_u64())
+    }
+    header.mode = mode.to_u32()
+    header.mtime = mtime
+    let frame: Vec<u8> = []
+    if header.size == 0 {
+        writer.write_entry(header, [], mut frame)?
+    } else {
+        writer.begin_entry(header, mut frame)?
+        emit(mut sink, frame)?
+        frame.clear()
+        let remaining = header.size
+        while remaining > 0 {
+            let capacity = std.num.min(remaining, buffer.len())
+            let chunk = buffer.items.slice_mut(0, capacity)
+            let n = read_into(fd, mut chunk)?
+            if n == 0 { fail .Io { message: "input was truncated: $name" } }
+            emit(mut sink, writer.pass_data(buffer.view_of()[0..n])?)?
+            remaining -= n
+        }
+        writer.end_entry(mut frame)?
+    }
+    emit(mut sink, frame)?
+    if kind == 1 {
+        let scan = Platform.scan(fd)
+        if scan == 0 { fail .Io { message: "cannot enumerate directory: $name" } }
+        defer { let _ = Platform.end_scan(scan) }
+        loop {
+            let chunk = buffer.items.slice_mut(0, buffer.len())
+            let n = Platform.next_name(scan, mut chunk)
+            if n == 0 { break }
+            if n < 0 { fail .Io { message: "cannot enumerate directory: $name" } }
+            let leaf = std.text.from_utf8_slice(buffer.view_of()[0..n.to_u64()])?
+            if leaf.contains("\\") {
+                fail .Io { message: "backslash in input member name" }
+            }
+            let path = "$name/$leaf"
+            let child = source(fd, leaf)?
+            defer { let _ = Platform.close(child) }
+            add_entry(child, path, mut sink, mut writer, mut buffer)?
+        }
+    }
+}
+
+priv fn add_operand(root: i32, path: str, mut sink: Sink, mut writer: tar.Writer, mut buffer: Vec<u8>)
+    needs { Platform } fails { Error, tar.Error, std.Malformed }
+{
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.len() > 255 {
+        fail .Io { message: "unsafe or unrepresentable input path: $path" }
+    }
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part == ".." { fail .Io { message: "unsafe input path: $path" } }
+        if !part.is_empty() && part != "." { parts.push(part.clone()) }
+    }
+    let fd = source(root, ".")?
+    defer { let _ = Platform.close(fd) }
+    let name = if path == "." || parts.is_empty() { "." } else { std.text.join(parts, "/") }
+    for part in parts {
+        let next = source(fd, part)?
+        let _ = Platform.close(fd)
+        fd = next
+    }
+    add_entry(fd, name, mut sink, mut writer, mut buffer)?
+}
+
+priv fn create_archive(command: Command, root: i32, output: i32)
+    needs { Platform } fails { Error, tar.Error, std.Malformed }
+{
+    let writer = tar.Writer.for_format(.Ustar, tar.Options.raw())
+    let sink = Sink { fd: output, gzip: command.gzip }
+    let buffer = Vec.filled<u8>(65536, 0)
+    for path in command.operands {
+        add_operand(root, path, mut sink, mut writer, mut buffer)?
+    }
+    let trailer: Vec<u8> = []
+    tar.Writer.finish(move writer, mut trailer)?
+    emit(mut sink, trailer)?
+    if command.gzip {
+        let encoded = std.compress.gzip.compress(sink.pending.view_of())
+        write_to(output, encoded)?
+    }
+}
+
+priv fn escape_name(mut out: std.bytes.Bytes, path: str) {
+    // Match GNU tar's default quoting under LC_ALL=C for these names.
+    let bytes: [u8] = path
+    for byte in bytes {
+        match byte {
+            7 => out.push_str("\\a"),
+            8 => out.push_str("\\b"),
+            9 => out.push_str("\\t"),
+            10 => out.push_str("\\n"),
+            11 => out.push_str("\\v"),
+            12 => out.push_str("\\f"),
+            13 => out.push_str("\\r"),
+            92 => out.push_str("\\\\"),
+            _ => {
+                if byte < 32 || byte > 126 {
+                    out.push_byte(92)
+                    out.push_byte(48 + (byte >> 6))
+                    out.push_byte(48 + ((byte >> 3) & 7))
+                    out.push_byte(48 + (byte & 7))
+                } else {
+                    out.push_byte(byte)
+                }
+            },
+        }
+    }
+}
+
+priv fn member_error(path: str, message: str) -> Error {
+    let text = std.bytes.Bytes.new()
+    escape_name(mut text, path)
+    let escaped = text.to_str() ?? ""
+    .Io { message: "$message: $escaped" }
+}
+
+priv fn read_archive(input: i32, root: i32, extract: bool, gzip: bool)
+    needs { Platform } fails { Error, tar.Error }
+{
+    let options = if extract { tar.Options.standard() } else { tar.Options.raw() }
+    if extract {
+        options.members = .Extract
+        options.fold_ascii_case = false
+    }
+    let reader = tar.Reader.with_options(options)
+    let state = if extract { Platform.extract(root) } else { 0u64 }
+    if extract && state == 0 { fail .Io { message: "cannot allocate extraction state" } }
+    defer { if extract { Platform.end_extract(state) } }
+    let output: i32 = -1
+    let name = ""
+    let buffer = Vec.filled<u8>(65536, 0)
+    let inflated = if gzip { read_gzip(input, mut buffer)? } else { [] }
+    let position: u64 = 0
+    let listing = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = 0
+        if gzip {
+            n = std.num.min(buffer.len(), inflated.len() - position)
+            if n != 0 { reader.push(inflated.view_of()[position..position + n]) }
+            position += n
+        } else {
+            let chunk = buffer.items.slice_mut(0, buffer.len())
+            n = read_into(input, mut chunk)?
+            if n != 0 { reader.push(buffer.view_of()[0..n]) }
+        }
+        if n == 0 { reader.finish() }
+        loop {
+            match reader.next()? {
+                .Entry { header } => {
+                    if extract {
+                        name = header.path.clone()
+                        if header.kind is .Directory {
+                            if Platform.extract_dir(root, name) != 0 {
+                                fail member_error(name, "cannot prepare directory")
+                            }
+                        } else if header.kind is .Regular {
+                            output = Platform.extract_file(state, name)
+                            if output < 0 { fail member_error(name, "cannot stage file") }
+                        } else {
+                            fail member_error(name, "unsupported archive entry type")
+                        }
+                    } else {
+                        escape_name(mut listing, header.path)
+                        if header.kind is .Directory && !header.path.ends_with("/") {
+                            listing.push_byte('/')
+                        }
+                        listing.push_byte(10)
+                    }
+                },
+                .Data { at, len } => {
+                    if output >= 0 { write_to(output, reader.buffer()[at..at + len])? }
+                },
+                .EntryEnd => {
+                    if output >= 0 {
+                        if Platform.commit_file(state) != 0 {
+                            fail member_error(name, "cannot publish file without overwriting")
+                        }
+                        output = -1
+                    }
+                },
+                .NeedMore | .End => break,
+            }
+        }
+        if !listing.is_empty() {
+            write_to(1, listing.view_of())?
+            listing.clear()
+        }
+        if n == 0 { break }
+    }
+    reader.expect_end()?
+}
+
+priv fn execute(command: Command)
+    needs { Platform } fails { Error, tar.Error, std.Malformed }
+{
+    if command.help {
+        write_to(1, "usage: btar -c|-t|-x [-z] -f ARCHIVE [-C DIRECTORY] [PATH ...]\nUse -f - for standard input or output. Creates POSIX ustar archives.\n")?
+        return
+    }
+    if command.version {
+        write_to(1, "btar 0.1.0\n")?
+        return
+    }
+    let create = command.action == 'c'
+    let root = Platform.directory(command.directory)
+    if root < 0 { fail .Io { message: "cannot open directory without following links: ${command.directory}" } }
+    defer { let _ = Platform.close(root) }
+    let named = command.archive != "-"
+    let fd = if named { Platform.archive(command.archive, if create { 1 } else { 0 }) }
+             else { if create { 1 } else { 0 } }
+    if fd < 0 { fail .Io { message: "cannot open archive: ${command.archive}" } }
+    defer { if named && fd >= 0 { let _ = Platform.close(fd) } }
+    if create {
+        create_archive(command, root, fd)?
+    } else {
+        read_archive(fd, root, command.action == 'x', command.gzip)?
+    }
+    let closed = if named { Platform.close(fd) } else { 0 }
+    fd = -1
+    if closed != 0 { fail .Io { message: "closing archive failed" } }
+}
+
+priv fn command_line(raw_args: Vec<std.bytes.Bytes>) -> Command fails { Error, std.Malformed } {
+    let args: Vec<str> = []
+    for raw in raw_args {
+        args.push(raw.to_str()?)
+    }
+    parse(args)?
+}
+
+priv fn run(raw_args: Vec<std.bytes.Bytes>)
+    needs { Platform } fails { Error, tar.Error, std.Malformed }
+{
+    let command = command_line(raw_args)?
+    execute(command)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Platform } {
+        let args = provide { std.os.Argv } { std.os.args_bytes() }
+        run(args) catch {
+            Error.Cli { message } => {
+                std.sys.Stdio.eprintln("btar: $message")
+                return 1
+            },
+            Error.Io { message } => {
+                std.sys.Stdio.eprintln("btar: $message")
+                return 1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("btar: names must be valid UTF-8")
+                return 1
+            },
+            error => {
+                std.sys.Stdio.eprintln("btar: invalid archive or unsupported ustar field (${std.text.show(error)})")
+                return 1
+            },
+        }
+        0
+    }
+}

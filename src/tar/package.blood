@@ -1,0 +1,9 @@
+Package {
+    name: "btar"
+    src: "."
+    entry: "btar.main"
+    ffi: Ffi {
+        symbols: ["btar_*"]
+        common: Link { c_sources: ["platform.c"] }
+    }
+}

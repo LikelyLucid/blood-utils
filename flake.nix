@@ -113,6 +113,7 @@
         '';
       };
       tools = lib.genAttrs names (n: if n == "sort" then sort else build n);
+      tar = build "tar";
       bundle = pkgs.symlinkJoin {
         name = "blood-utils";
         paths = builtins.attrValues tools;
@@ -129,27 +130,42 @@
         type = "app";
         program = "${package}/bin/b${name}";
         meta.description = "Run the Blood implementation of ${name}";
-      }) tools;
+      }) (tools // { inherit tar; });
       packages.${system} = tools // {
         default = bundle;
-        inherit blood replacements;
+        inherit blood replacements tar;
       };
-      checks.${system}.parity =
-        pkgs.runCommand "blood-utils-parity"
-          {
-            nativeBuildInputs = [
-              pkgs.python3
-              pkgs.coreutils
-              pkgs.findutils
-              pkgs.gnused
-              pkgs.jq
-            ];
-          }
-          ''
-            python3 ${./tests/compare.py} ${bundle}
-            python3 ${./tests/compare.py} ${replacements} --unprefixed --large
-            touch "$out"
-          '';
+      checks.${system} = {
+        tar =
+          pkgs.runCommand "btar-interop"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.gnutar
+                pkgs.gzip
+              ];
+            }
+            ''
+              python3 ${./src/tar/tests/test_cli.py} ${tar}/bin/btar --gnu ${pkgs.gnutar}/bin/tar
+              touch "$out"
+            '';
+        parity =
+          pkgs.runCommand "blood-utils-parity"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.coreutils
+                pkgs.findutils
+                pkgs.gnused
+                pkgs.jq
+              ];
+            }
+            ''
+              python3 ${./tests/compare.py} ${bundle}
+              python3 ${./tests/compare.py} ${replacements} --unprefixed --large
+              touch "$out"
+            '';
+      };
       devShells.${system}.default = pkgs.mkShellNoCC {
         packages = [
           blood
