@@ -83,3 +83,20 @@ storage first. See [supported commands and limits](src/tar/README.md).
 The [0.1 benchmark results](docs/tar-performance.md) predate streaming gzip.
 
 For repeatable CLI compatibility testing, see the [coverage-guided test guide](tests/fuzz/README.md).
+
+## GNU grep-compatible bgrep
+
+The separate `bgrep` package patches upstream bgrep 0.1.9 so the same executable
+keeps ripgrep's flags when invoked as `bgrep` or `rg`, and accepts GNU grep's
+flags when invoked as `grep`, `egrep` or `fgrep`.
+
+```sh
+nix build .#bgrep
+ln -s "$PWD/result/bin/bgrep" /tmp/grep
+/tmp/grep -rn 'pattern' src
+```
+
+The patch lives in [src/grep/grep-mode.patch](src/grep/grep-mode.patch) and the
+compatibility suite is [tests/grep_compat.py](tests/grep_compat.py). See
+[src/grep/README.md](src/grep/README.md) for supported flags and known edge
+cases.

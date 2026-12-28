@@ -1,0 +1,1431 @@
+diff -ruN a/apps/bgrep/cli.blood b/apps/bgrep/cli.blood
+--- a/apps/bgrep/cli.blood	2026-12-23 08:47:54.000000000 +1300
++++ b/apps/bgrep/cli.blood	2026-12-29 11:39:36.592949572 +1300
+@@ -10,6 +10,19 @@
+ @derive(Copy)
+ pub enum Mode { Lines, Files, Count, CountMatches, List, FilesWithoutMatch }
+ 
++/// How a directory operand is handled. `bgrep`/`rg` always recurse; GNU grep mode defaults to
++/// `Read` (a directory is an error) and switches to `Recurse` with `-r`/`-R`/`-d recurse`.
++@derive(Copy)
++pub enum DirMode { Read, Recurse, Skip }
++
++/// How a non-regular device, FIFO or socket operand is handled (`-D read|skip`).
++@derive(Copy)
++pub enum DeviceMode { Read, Skip }
++
++/// Regex dialect selected by GNU grep's `-G`/`-E`/`-F`/`-P` flags.
++@derive(Copy)
++pub enum GrepRegex { Basic, Extended, Fixed, Perl }
++
+ /// Case-folding policy chosen by `-s`, `-i`, and `-S`; the last flag on the command line wins.
+ @derive(Copy)
+ pub enum CaseMode { Sensitive, Insensitive, Smart }
+@@ -242,6 +255,19 @@
+     only_matching: bool = false,
+     text: bool = false,
+     binary: bool = false,
++    /// GNU grep `-I` / `--binary-files=without-match`: skip a binary file entirely.
++    skip_binary: bool = false,
++    /// GNU grep `-T`: put a tab between the prefix and the line body.
++    initial_tab: bool = false,
++    /// Width GNU grep `-T` pads line numbers to (digits of the file size, or 20 for stdin).
++    tab_width: u64 = 0,
++    /// GNU grep `--label`: the name printed for standard input.
++    label: Option<str> = .None,
++    /// True when invoked through the `grep`/`egrep`/`fgrep` name.
++    grep_mode: bool = false,
++    grep_regex: GrepRegex = .Basic,
++    dir_mode: DirMode = .Recurse,
++    device_mode: DeviceMode = .Read,
+     search_zip: bool = false,
+     encoding: Encoding = .Auto,
+     cache: Option<bool> = .None,
+@@ -699,6 +725,12 @@
+     }
+ }
+ 
++/// [[fmt_errno_msg]] with the program prefix GNU grep mode expects.
++pub fn fmt_errno_msg_for(path: [u8], code: i32, grep_mode: bool) -> str {
++    let m: str = fmt_errno_msg(path, code)
++    if grep_mode { "grep:${m[6..m.len]}" } else { m }
++}
++
+ /// Terminal and root-arity environment used to resolve ripgrep's default output flags.
+ @derive(Copy)
+ pub struct OutputEnv { stdout_tty: bool, single_file: bool, sole_stdin: bool = false }
+diff -ruN a/apps/bgrep/engine.blood b/apps/bgrep/engine.blood
+--- a/apps/bgrep/engine.blood	2026-12-23 08:47:54.000000000 +1300
++++ b/apps/bgrep/engine.blood	2026-12-29 11:35:07.784365445 +1300
+@@ -735,6 +735,17 @@
+     o.only_matching = opts.only_matching
+     o.text = opts.text
+     o.binary = opts.binary
++    o.skip_binary = opts.skip_binary
++    o.initial_tab = opts.initial_tab
++    o.tab_width = opts.tab_width
++    o.label = match opts.label {
++        .Some(s) => .Some(s.clone()),
++        .None => .None,
++    }
++    o.grep_mode = opts.grep_mode
++    o.grep_regex = opts.grep_regex
++    o.dir_mode = opts.dir_mode
++    o.device_mode = opts.device_mode
+     o.search_zip = opts.search_zip
+     o.encoding = opts.encoding
+     o.cache = opts.cache
+diff -ruN a/apps/bgrep/file/stream.blood b/apps/bgrep/file/stream.blood
+--- a/apps/bgrep/file/stream.blood	2026-12-23 08:47:54.000000000 +1300
++++ b/apps/bgrep/file/stream.blood	2026-12-29 11:35:54.982556245 +1300
+@@ -85,7 +85,7 @@
+ }
+ 
+ /// Searches a whole-file byte slice, giving `--null-data` its NUL-terminated record semantics.
+-pub fn search_slice(path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape) -> FileHit fails { std.os.Errno, NotFound } {
++pub fn search_slice(path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+     if opts.null_data {
+         // `--null-data` splits records on NUL, so `-E`/BOM transcoding runs first and the decoded
+         // UTF-8 is what NUL-splitting sees (rg's ordering): a UTF-16LE file's NULs vanish into its
+@@ -238,7 +238,7 @@
+ }
+ 
+ /// Searches a whole-file byte slice (`BinaryCheck.Checked` skips the redundant NUL scan).
+-pub fn search_slice_direct(path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape) -> FileHit fails { std.os.Errno, NotFound } {
++pub fn search_slice_direct(path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+     if opts.multiline {
+         return search_multiline_slice(path, opts, e, color, data, check, mut sink, mut ctx, paint, shape)?
+     }
+@@ -655,6 +655,10 @@
+ 
+ /// Finalizes streaming output when a NUL byte stopped the scan at `nul_abs`.
+ pub fn finish_stream_binary(path: [u8], opts: Options, e: Engine, origin: PathOrigin, nul_abs: u64, mut tc: Transcoder, mut st: StreamState, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++    if opts.skip_binary {
++        carry.clear()
++        return emit_skipped_binary(path, opts, paint.fmt.color, shape, mut sink)
++    }
+     let explicit: bool = treat_as_binary(opts, origin)
+     if !explicit && (opts.mode is Mode.FilesWithoutMatch) {
+         carry.clear()
+diff -ruN a/apps/bgrep/file.blood b/apps/bgrep/file.blood
+--- a/apps/bgrep/file.blood	2026-12-23 08:47:54.000000000 +1300
++++ b/apps/bgrep/file.blood	2026-12-29 11:41:11.955201979 +1300
+@@ -393,6 +393,15 @@
+     FileHit { matched: opts.mode is Mode.FilesWithoutMatch, matched_lines: 0, matches: 0, searched: 0 }
+ }
+ 
++/// GNU grep `-I` still prints a zero count and a `-L` path for a skipped binary file.
++pub fn emit_skipped_binary(path: [u8], opts: Options, color: bool, shape: Shape, mut sink: std.bytes.Bytes) -> FileHit {
++    if !(shape is Shape.Quiet) {
++        if opts.mode is Mode.Count { push_count(mut sink, path, 0, opts, color) }
++        else if opts.mode is Mode.FilesWithoutMatch { push_path(mut sink, path, opts, color) }
++    }
++    skipped_binary_hit(opts)
++}
++
+ /// Whether a walked `-l -v` search must verify the rest of the file has no NUL before reporting it.
+ @inline
+ pub fn is_walked_list_invert(_opts: Options, _origin: PathOrigin) -> bool {
+@@ -468,6 +477,7 @@
+         && !opts.stats
+         && !opts.passthru
+         && !opts.crlf
++        && !opts.initial_tab
+         && !color
+         && !opts.only_matching
+         && !use_heading(opts)
+@@ -486,7 +496,7 @@
+ /// Whether plain `-o` (non-empty, non-PCRE, non-inverted, no color/replace/trim/col/offset) can
+ /// emit each submatch straight into `sink` without allocating `Vec<LineMatch>` or `Vec<Submatch>`.
+ pub fn is_direct_only_match(opts: Options, color: bool, shape: Shape, e: Engine) -> bool {
+-    if !opts.only_matching || opts.invert || opts.trim || opts.null_data || opts.multiline || !(shape is Shape.Plain) { return false }
++    if !opts.only_matching || opts.invert || opts.trim || opts.initial_tab || opts.null_data || opts.multiline || !(shape is Shape.Plain) { return false }
+     if !(opts.path_separator is Option.None) || !(opts.hyperlink is HyperlinkFormat.None) || opts.json || opts.vimgrep || opts.stats || opts.passthru || opts.crlf || color || use_heading(opts) || opts.null_sep || opts.column || opts.byte_offset || !(opts.replace is Option.None) || !(opts.max_columns is Option.None) || !(opts.mode is Mode.Lines) { return false }
+     match e {
+         Engine.Literal { needle, .. } => needle.len() > 0u64,
+@@ -633,7 +643,7 @@
+ }
+ 
+ /// Emits the binary-file match record for an explicit CLI binary file when a match is found.
+-pub fn emit_explicit_binary_hit(path: [u8], opts: Options, color: bool, shape: Shape, at: u64, searched: u64, mut sink: std.bytes.Bytes) -> FileHit {
++pub fn emit_explicit_binary_hit(path: [u8], opts: Options, color: bool, shape: Shape, at: u64, searched: u64, mut sink: std.bytes.Bytes) -> FileHit needs { std.os.Libc } {
+     if opts.mode is Mode.FilesWithoutMatch {
+         return FileHit { matched: false, matched_lines: 1, matches: 1, searched }
+     }
+@@ -689,6 +699,7 @@
+ }
+ 
+ pub fn search_binary_fd(path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, at: u64, fd: std.os.Fd, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++    if opts.skip_binary { return skipped_binary_hit(opts) }
+     if budget_spent(opts.limit) {
+         scratch.clear()
+         return no_hit()
+@@ -937,6 +948,7 @@
+     path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, data: [u8], origin: PathOrigin,
+     mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode, start_ns: u64,
+ ) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
++    if opts.skip_binary { return emit_skipped_binary(path, opts, color, shape, mut sink) }
+     if !(origin is PathOrigin.Explicit) { return skipped_binary_hit(opts) }
+     let at: u64 = find_nul(data)
+     if binary_scans_full(opts) {
+@@ -987,11 +999,35 @@
+ }
+ 
+ 
++pub fn digits_u64(n: u64) -> u64 {
++    let digits: u64 = 1
++    let x: u64 = n
++    while x >= 10u64 { x /= 10u64; digits += 1 }
++    digits
++}
++
++priv fn tab_width_for_path(path: [u8]) -> u64 needs { std.os.Libc } {
++    let st: std.sys.CStat = try { stat_at_bytes(path, 0i32)? } catch { std.os.Errno { .. } => return 19u64 }
++    if (std.sys.stat_mode(st) & 0xF000u16) != 0x8000u16 { return 19u64 }
++    let sz: i64 = std.sys.stat_size(st)
++    if sz <= 0i64 { return 1u64 }
++    digits_u64(sz.to_u64())
++}
++
+ /// Searches `path` without double-opening on `EACCES`/`ENOENT`. Streams 64 KiB chunks directly
+ /// for `-q`, `-l`, `--files-without-match`, and `-m1` (and any file whose first NUL byte falls
+ /// at or after `READ_BLOCK`) so binary NUL-after-match semantics match `rg 15.2.0` across modes.
+ /// A named file's NUL past 64 KiB follows how ripgrep reads that file ([[finish_late_nul]]).
+ pub fn search_file(path: [u8], opts: Options, e: Engine, color: bool, origin: PathOrigin, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
++    if opts.initial_tab && opts.tab_width == 0 {
++        let o: Options = copy_options(opts)
++        o.tab_width = tab_width_for_path(path)
++        return search_file_with_opts(path, o, e, color, origin, mut scratch, mut sink, mut ctx, sink_mode)?
++    }
++    search_file_with_opts(path, opts, e, color, origin, mut scratch, mut sink, mut ctx, sink_mode)?
++}
++
++priv fn search_file_with_opts(path: [u8], opts: Options, e: Engine, color: bool, origin: PathOrigin, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
+     let shape: Shape = file_shape(opts)
+     // A new file always starts a fresh context window. `--null-data` records can hold newlines, so
+     // they are searched record by record inside `search_file_null_data`; this reset must happen
+@@ -1010,6 +1046,7 @@
+     let load: Load = read_lean(path, mut scratch, read_policy(opts))
+     match move load {
+         Load.Binary { at, stream } => {
++            if opts.skip_binary { return emit_skipped_binary(path, opts, color, shape, mut sink) }
+             let can_stream: bool = stream || at >= READ_BLOCK
+             if at >= READ_BLOCK && late_nul_named(opts, origin) {
+                 let fd: std.os.Fd = open_read_bytes(path)?
+@@ -1072,8 +1109,14 @@
+ }
+ 
+ /// Streams standard input (fd 0, never closed) as `<stdin>` with full-buffer NUL checking.
+-pub fn search_stdin(opts: Options, e: Engine, color: bool, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.os.Errno, NotFound } {
+-    let path: [u8] = "<stdin>"
++pub fn search_stdin(opts_in: Options, e: Engine, color: bool, mut scratch: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.os.Errno, NotFound } {
++    let opts: Options = copy_options(opts_in)
++    if opts.initial_tab && opts.tab_width == 0 { opts.tab_width = 19u64 }
++    let path_buf: std.bytes.Bytes = match opts.label {
++        Option.Some(l) => path_bytes(l),
++        Option.None => path_bytes(b"<stdin>"),
++    }
++    let path: [u8] = path_buf.view_of()
+     let shape: Shape = file_shape(opts)
+     let paint: Paint = make_paint(path, opts, color, shape)
+     if shape is Shape.Context { Ctx.begin_file(mut ctx) }
+@@ -1088,6 +1131,13 @@
+         o.text = true
+         return huge_search_serial(path, o, e, mut scratch, mut sink, mut ctx, paint, shape, fd0, 0, PathOrigin.Explicit, READ_BLOCK, sink_mode)?
+     }
++    if opts.skip_binary && !opts.null_data {
++        read_to_eof(fd0, mut scratch)?
++        if is_binary(scratch.view_of()) { return emit_skipped_binary(path, opts, color, shape, mut sink) }
++        let hit: FileHit = search_slice_live(path, opts, e, color, scratch.view_of(), BinaryCheck.Needed, mut sink, mut ctx, paint, shape, sink_mode)?
++        if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
++        return hit
++    }
+     if opts.search_zip {
+         // `-z` on stdin: stdin is not seekable, so it is read once and classified by magic alone.
+         // gzip and zstd stream from that in-memory cursor and a tool-only format decodes through a
+@@ -1101,6 +1151,7 @@
+             // `-z` stdin is binary-skipped, not noticed: that is what `rg -z` answers for a pipe.
+             // Under `--null-data` a NUL is a record terminator, never a binary marker.
+             if !opts.text && !opts.null_data && is_binary(scratch.view_of()) { return skipped_binary_hit(opts) }
++            if opts.skip_binary && is_binary(scratch.view_of()) { return skipped_binary_hit(opts) }
+             let hit: FileHit = search_slice_live(path, opts, e, color, scratch.view_of(), BinaryCheck.Needed, mut sink, mut ctx, paint, shape, sink_mode)?
+             if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+             return hit
+diff -ruN a/apps/bgrep/grep.blood b/apps/bgrep/grep.blood
+--- a/apps/bgrep/grep.blood	1970-01-01 12:00:00.000000000 +1200
++++ b/apps/bgrep/grep.blood	2026-12-29 11:40:54.710346939 +1300
+@@ -0,0 +1,583 @@
++/// GNU grep command-line dialect, BRE/ERE translation, and invocation-name dispatch.
++///
++/// `bgrep` keeps ripgrep's flags when invoked as `bgrep` or `rg`. When the same executable is
++/// reached through a `grep`, `egrep` or `fgrep` symlink, this module parses GNU grep's flags and
++/// maps them onto the same search engine and output pipeline.
++namespace bgrep
++
++@derive(Copy)
++pub enum Invocation { Bgrep, Grep, Egrep, Fgrep }
++
++/// Classifies `argv[0]` by its basename. Anything other than grep/egrep/fgrep stays in bgrep mode.
++pub fn invocation_from_argv0(arg0: Option<std.bytes.Bytes>) -> Invocation {
++    let .Some(raw) = arg0 else { return .Bgrep }
++    let b: [u8] = raw.view_of()
++    let start: u64 = 0
++    for i in 0..b.len {
++        if b[i] == '/' || b[i] == '\\' { start = i + 1 }
++    }
++    let name: [u8] = b[start..b.len]
++    if std.bytes.eq(name, b"grep") { .Grep }
++    else if std.bytes.eq(name, b"egrep") { .Egrep }
++    else if std.bytes.eq(name, b"fgrep") { .Fgrep }
++    else { .Bgrep }
++}
++
++pub fn is_grep_invocation(inv: Invocation) -> bool {
++    (inv is Invocation.Grep) || (inv is Invocation.Egrep) || (inv is Invocation.Fgrep)
++}
++
++pub fn grep_version_text() -> str { "grep (bgrep) ${VERSION_TRIPLE}" }
++
++pub fn grep_help_text() -> str {
++    "Usage: grep [OPTION]... PATTERNS [FILE]...\nSearch for PATTERNS in each FILE.\n\nPattern selection and interpretation:\n  -E, --extended-regexp     PATTERNS are extended regular expressions\n  -F, --fixed-strings       PATTERNS are strings\n  -G, --basic-regexp        PATTERNS are basic regular expressions (default)\n  -P, --perl-regexp         PATTERNS are Perl regular expressions\n  -e, --regexp=PATTERNS     use PATTERNS for matching\n  -f, --file=FILE           take PATTERNS from FILE\n  -i, --ignore-case         ignore case distinctions\n      --no-ignore-case      do not ignore case distinctions\n  -w, --word-regexp         match only whole words\n  -x, --line-regexp         match only whole lines\n  -z, --null-data           a data line ends in 0 byte, not newline\n\nMiscellaneous:\n  -s, --no-messages         suppress error messages\n  -v, --invert-match        select non-matching lines\n  -V, --version             display version information and exit\n      --help                display this help text and exit\n\nOutput control:\n  -m, --max-count=NUM       stop after NUM selected lines\n  -b, --byte-offset         print the byte offset with output lines\n  -n, --line-number         print line number with output lines\n      --line-buffered       flush output on every line\n  -H, --with-filename       print file name with output lines\n  -h, --no-filename         suppress the file name prefix on output\n      --label=LABEL         use LABEL as the standard input file name prefix\n  -o, --only-matching       show only nonempty parts of lines that match\n  -q, --quiet, --silent     suppress all normal output\n      --binary-files=TYPE   assume that binary files are TYPE\n  -a, --text                equivalent to --binary-files=text\n  -I                        equivalent to --binary-files=without-match\n  -d, --directories=ACTION  how to handle directories\n  -D, --devices=ACTION      how to handle devices, FIFOs and sockets\n  -r, --recursive           like --directories=recurse\n  -R, --dereference-recursive  likewise, but follow all symlinks\n      --include=GLOB        search only files that match GLOB\n      --exclude=GLOB        skip files that match GLOB\n      --exclude-from=FILE   skip files that match any pattern from FILE\n      --exclude-dir=GLOB    skip directories that match GLOB\n  -L, --files-without-match print only names of FILEs with no selected lines\n  -l, --files-with-matches  print only names of FILEs with selected lines\n  -c, --count               print only a count of selected lines per FILE\n  -T, --initial-tab         make tabs line up (if needed)\n  -Z, --null                print 0 byte after FILE name\n\nContext control:\n  -B, --before-context=NUM  print NUM lines of leading context\n  -A, --after-context=NUM   print NUM lines of trailing context\n  -C, --context=NUM         print NUM lines of output context\n  -NUM                      same as --context=NUM\n      --group-separator=SEP print SEP on line between matches with context\n      --no-group-separator  do not print separator for matches with context\n      --color[=WHEN], --colour[=WHEN]  highlight matching strings\n  -U, --binary              do not strip CR characters at EOL (no-op on Unix)\n"
++}
++
++priv fn grep_usage(move msg: str) -> Fault { Fault.Usage { msg } }
++
++priv fn grep_colors() -> ColorSpecs {
++    ColorSpecs {
++        path: ColorSpec { fg: TermColor.Ansi { code: 5u8 } },
++        line: ColorSpec { fg: TermColor.Ansi { code: 2u8 } },
++        column: ColorSpec { fg: TermColor.Ansi { code: 2u8 } },
++        matched: ColorSpec { fg: TermColor.Ansi { code: 1u8 }, bold: true },
++        highlight: ColorSpec {},
++    }
++}
++
++priv fn push_grep_patterns(mut out: Vec<str>, pat: str) {
++    if pat.len == 0 {
++        out.push(pat.clone())
++        return
++    }
++    let start: u64 = 0
++    let i: u64 = 0
++    while i < pat.len {
++        if pat.byte(i) == '\n' {
++            out.push(pat[start..i].clone())
++            start = i + 1
++        }
++        i += 1
++    }
++    if start < pat.len { out.push(pat[start..pat.len].clone()) }
++}
++
++priv fn grep_value(raw_argv: [std.bytes.Bytes], mut i: u64, tok: [u8], start: u64, opt: str) -> str fails { Fault } {
++    if start < tok.len { return std.text.from_utf8_lossy(tok[start..tok.len]) }
++    if i >= raw_argv.len { fail grep_usage("grep: option '$opt' requires an argument") }
++    let v: str = std.text.from_utf8_lossy(raw_argv[i].view_of())
++    i += 1
++    v
++}
++
++priv fn grep_long_value(raw_argv: [std.bytes.Bytes], mut i: u64, tok: [u8], eq: u64, opt: str) -> str fails { Fault } {
++    if eq < tok.len { return std.text.from_utf8_lossy(tok[eq + 1..tok.len]) }
++    if i >= raw_argv.len { fail grep_usage("grep: option '$opt' requires an argument") }
++    let v: str = std.text.from_utf8_lossy(raw_argv[i].view_of())
++    i += 1
++    v
++}
++
++priv fn parse_grep_color(val: str) -> std.sys.ColorMode fails { Fault } {
++    if val == "force" { .Always }
++    else if val == "none" { .Never }
++    else if val == "tty" || val == "if-tty" { .Auto }
++    else { color_value(val)? }
++}
++
++priv fn parse_grep_binary(val: str, mut o: Options) fails { Fault } {
++    if val == "binary" { o.binary = true; o.text = false; o.skip_binary = false }
++    else if val == "text" { o.text = true; o.binary = false; o.skip_binary = false }
++    else if val == "without-match" { o.skip_binary = true; o.binary = false; o.text = false }
++    else { fail grep_usage("grep: unknown binary-files type '$val'") }
++}
++
++priv fn parse_grep_directories(val: str, mut o: Options) fails { Fault } {
++    if val == "read" { o.dir_mode = .Read }
++    else if val == "recurse" { o.dir_mode = .Recurse }
++    else if val == "skip" { o.dir_mode = .Skip }
++    else { fail grep_usage("grep: unknown directories action '$val'") }
++}
++
++priv fn parse_grep_devices(val: str, mut o: Options) fails { Fault } {
++    if val == "read" { o.device_mode = .Read }
++    else if val == "skip" { o.device_mode = .Skip }
++    else { fail grep_usage("grep: unknown devices action '$val'") }
++}
++
++priv fn load_exclude_file(path: str, mut globs: Vec<str>) needs { std.sys.Fs } fails { Fault } {
++    let raw: str = try { std.sys.Fs.read_text(path)? } catch {
++        std.sys.IoError { kind, .. } => fail grep_usage("grep: $path: $kind"),
++        std.Malformed { .. } => fail grep_usage("grep: $path: invalid UTF-8"),
++    }
++    for line in raw.split("\n") {
++        let g: str = line.trim()
++        if g.len > 0 { globs.push("!$g") }
++    }
++}
++
++/// Parses GNU grep's argv (excluding argv[0]) into the shared [[Options]].
++pub fn parse_grep_argv_bytes(raw_argv: [std.bytes.Bytes], inv: Invocation) -> Options needs { std.sys.Fs } fails { Fault } {
++    let o: Options = Options.new()
++    o.grep_mode = true
++    o.no_ignore = true
++    o.hidden = true
++    o.no_ignore_vcs = true
++    o.no_ignore_parent = true
++    o.no_require_git = true
++    o.binary = true
++    o.text = false
++    o.skip_binary = false
++    o.explicit_heading = true
++    o.heading = false
++    o.explicit_line_number = true
++    o.line_number = false
++    o.explicit_filename = false
++    o.with_filename = false
++    o.threads = 1
++    o.include_zero = true
++    o.context_separator = .Some("--")
++    o.colors = grep_colors()
++    o.label = .Some("(standard input)")
++    o.dir_mode = .Read
++    o.device_mode = .Read
++    o.grep_regex = if inv is Invocation.Egrep { .Extended } else if inv is Invocation.Fgrep { .Fixed } else { .Basic }
++
++    let raw_patterns: Vec<str> = []
++    let glob_specs: Vec<str> = []
++    let raw_pos: Vec<std.bytes.Bytes> = []
++    let pattern_supplied: bool = false
++    let recursive: bool = false
++    let after_val: Option<u64> = .None
++    let before_val: Option<u64> = .None
++    let ctx_val: Option<u64> = .None
++    let i: u64 = 0
++    let after_dashdash: bool = false
++    while i < raw_argv.len {
++        let tok: [u8] = raw_argv[i].view_of()
++        i += 1
++        if after_dashdash {
++            raw_pos.push(raw_argv[i - 1].clone())
++            continue
++        }
++        if tok.len == 2 && tok[0] == '-' && tok[1] == '-' {
++            after_dashdash = true
++            continue
++        }
++        if tok.len >= 2 && tok[0] == '-' && tok[1] == '-' {
++            let eq: u64 = std.bytes.find_byte(tok, 0, tok.len, '=')
++            let name: str = std.text.from_utf8_lossy(tok[0..eq])
++            if name == "--extended-regexp" { o.grep_regex = .Extended }
++            else if name == "--fixed-strings" { o.grep_regex = .Fixed }
++            else if name == "--basic-regexp" { o.grep_regex = .Basic }
++            else if name == "--perl-regexp" { o.grep_regex = .Perl }
++            else if name == "--ignore-case" { o.case_mode = .Insensitive }
++            else if name == "--no-ignore-case" { o.case_mode = .Sensitive }
++            else if name == "--word-regexp" { o.word = true; o.line_regexp = false }
++            else if name == "--line-regexp" { o.line_regexp = true; o.word = false }
++            else if name == "--null-data" { o.null_data = true; o.crlf = false }
++            else if name == "--no-messages" { o.no_messages = true }
++            else if name == "--invert-match" { o.invert = true }
++            else if name == "--version" { fail Fault.Version }
++            else if name == "--help" { fail Fault.Help }
++            else if name == "--byte-offset" { o.byte_offset = true }
++            else if name == "--line-number" { o.line_number = true; o.explicit_line_number = true }
++            else if name == "--line-buffered" { o.buffer = .Line }
++            else if name == "--with-filename" { o.with_filename = true; o.explicit_filename = true }
++            else if name == "--no-filename" { o.with_filename = false; o.explicit_filename = true }
++            else if name == "--only-matching" { o.only_matching = true }
++            else if name == "--quiet" || name == "--silent" { o.quiet = true }
++            else if name == "--text" { o.text = true; o.binary = false; o.skip_binary = false }
++            else if name == "--binary" { () }
++            else if name == "--recursive" { recursive = true; o.dir_mode = .Recurse }
++            else if name == "--dereference-recursive" { recursive = true; o.follow = true; o.dir_mode = .Recurse }
++            else if name == "--files-without-match" { o.mode = .FilesWithoutMatch }
++            else if name == "--files-with-matches" { o.mode = .List }
++            else if name == "--count" { o.mode = .Count }
++            else if name == "--initial-tab" { o.initial_tab = true }
++            else if name == "--null" { o.null_sep = true }
++            else if name == "--no-group-separator" { o.context_separator = .None }
++            else if name == "--regexp" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--regexp")?
++                push_grep_patterns(mut raw_patterns, val)
++                pattern_supplied = true
++            }
++            else if name == "--file" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--file")?
++                let os_p: std.path.OsPath = std.path.OsPath.from_str(val)
++                o.pattern_files.push(os_p.display_safe())
++                o.raw_pattern_files.push(os_p)
++                pattern_supplied = true
++            }
++            else if name == "--max-count" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--max-count")?
++                o.limit = .Some(count_value(val, "--max-count")?)
++            }
++            else if name == "--after-context" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--after-context")?
++                after_val = .Some(count_value(val, "--after-context")?)
++            }
++            else if name == "--before-context" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--before-context")?
++                before_val = .Some(count_value(val, "--before-context")?)
++            }
++            else if name == "--context" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--context")?
++                ctx_val = .Some(count_value(val, "--context")?)
++            }
++            else if name == "--label" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--label")?
++                o.label = .Some(val)
++            }
++            else if name == "--binary-files" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--binary-files")?
++                parse_grep_binary(val, mut o)?
++            }
++            else if name == "--directories" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--directories")?
++                parse_grep_directories(val, mut o)?
++            }
++            else if name == "--devices" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--devices")?
++                parse_grep_devices(val, mut o)?
++            }
++            else if name == "--include" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--include")?
++                glob_specs.push(val)
++            }
++            else if name == "--exclude" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--exclude")?
++                glob_specs.push("!$val")
++            }
++            else if name == "--exclude-dir" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--exclude-dir")?
++                if val.ends_with("/") { glob_specs.push("!$val") } else { glob_specs.push("!$val/") }
++            }
++            else if name == "--exclude-from" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--exclude-from")?
++                load_exclude_file(val, mut glob_specs)?
++            }
++            else if name == "--group-separator" {
++                let val: str = grep_long_value(raw_argv, mut i, tok, eq, "--group-separator")?
++                o.context_separator = .Some(val)
++            }
++            else if name == "--color" || name == "--colour" {
++                if eq < tok.len {
++                    o.color = parse_grep_color(std.text.from_utf8_lossy(tok[eq + 1..tok.len]))?
++                } else {
++                    o.color = .Always
++                }
++            }
++            else {
++                fail grep_usage("grep: unrecognized option '$name'")
++            }
++            continue
++        }
++        if tok.len >= 2 && tok[0] == '-' && tok[1] >= '0' && tok[1] <= '9' {
++            let all_digits: bool = for k in 1..tok.len {
++                if tok[k] < '0' || tok[k] > '9' { break false }
++            } else { true }
++            if all_digits {
++                let n: u64 = count_value(std.text.from_utf8_lossy(tok[1..tok.len]), "-NUM")?
++                ctx_val = .Some(n)
++                continue
++            }
++        }
++        if tok.len >= 2 && tok[0] == '-' && tok[1] != '-' {
++            let k: u64 = 1
++            while k < tok.len {
++                let c: u8 = tok[k]
++                k += 1
++                if c == 'E' { o.grep_regex = .Extended }
++                else if c == 'F' { o.grep_regex = .Fixed }
++                else if c == 'G' { o.grep_regex = .Basic }
++                else if c == 'P' { o.grep_regex = .Perl }
++                else if c == 'i' || c == 'y' { o.case_mode = .Insensitive }
++                else if c == 'w' { o.word = true; o.line_regexp = false }
++                else if c == 'x' { o.line_regexp = true; o.word = false }
++                else if c == 'z' { o.null_data = true; o.crlf = false }
++                else if c == 's' { o.no_messages = true }
++                else if c == 'v' { o.invert = true }
++                else if c == 'V' { fail Fault.Version }
++                else if c == '?' { fail Fault.Help }
++                else if c == 'b' { o.byte_offset = true }
++                else if c == 'n' { o.line_number = true; o.explicit_line_number = true }
++                else if c == 'H' { o.with_filename = true; o.explicit_filename = true }
++                else if c == 'h' { o.with_filename = false; o.explicit_filename = true }
++                else if c == 'o' { o.only_matching = true }
++                else if c == 'q' { o.quiet = true }
++                else if c == 'a' { o.text = true; o.binary = false; o.skip_binary = false }
++                else if c == 'I' { o.skip_binary = true; o.binary = false; o.text = false }
++                else if c == 'r' { recursive = true; o.dir_mode = .Recurse }
++                else if c == 'R' { recursive = true; o.follow = true; o.dir_mode = .Recurse }
++                else if c == 'L' { o.mode = .FilesWithoutMatch }
++                else if c == 'l' { o.mode = .List }
++                else if c == 'c' { o.mode = .Count }
++                else if c == 'T' { o.initial_tab = true }
++                else if c == 'Z' { o.null_sep = true }
++                else if c == 'U' { () }
++                else if c == 'e' {
++                    let val: str = grep_value(raw_argv, mut i, tok, k, "-e")?
++                    push_grep_patterns(mut raw_patterns, val)
++                    pattern_supplied = true
++                    k = tok.len
++                }
++                else if c == 'f' {
++                    let val: str = grep_value(raw_argv, mut i, tok, k, "-f")?
++                    let os_p: std.path.OsPath = std.path.OsPath.from_str(val)
++                    o.pattern_files.push(os_p.display_safe())
++                    o.raw_pattern_files.push(os_p)
++                    pattern_supplied = true
++                    k = tok.len
++                }
++                else if c == 'm' {
++                    let val: str = grep_value(raw_argv, mut i, tok, k, "-m")?
++                    o.limit = .Some(count_value(val, "-m")?)
++                    k = tok.len
++                }
++                else if c == 'A' {
++                    let val: str = grep_value(raw_argv, mut i, tok, k, "-A")?
++                    after_val = .Some(count_value(val, "-A")?)
++                    k = tok.len
++                }
++                else if c == 'B' {
++                    let val: str = grep_value(raw_argv, mut i, tok, k, "-B")?
++                    before_val = .Some(count_value(val, "-B")?)
++                    k = tok.len
++                }
++                else if c == 'C' {
++                    let val: str = grep_value(raw_argv, mut i, tok, k, "-C")?
++                    ctx_val = .Some(count_value(val, "-C")?)
++                    k = tok.len
++                }
++                else if c == 'd' {
++                    let val: str = grep_value(raw_argv, mut i, tok, k, "-d")?
++                    parse_grep_directories(val, mut o)?
++                    k = tok.len
++                }
++                else if c == 'D' {
++                    let val: str = grep_value(raw_argv, mut i, tok, k, "-D")?
++                    parse_grep_devices(val, mut o)?
++                    k = tok.len
++                }
++                else {
++                    fail grep_usage("grep: invalid option -- '$c'")
++                }
++            }
++            continue
++        }
++        raw_pos.push(raw_argv[i - 1].clone())
++    }
++
++    if !pattern_supplied {
++        if raw_pos.len() == 0 { fail grep_usage("Usage: grep [OPTION]... PATTERNS [FILE]...") }
++        let first_b: std.bytes.Bytes = try { raw_pos.remove(0)? } catch { NotFound { .. } => fail grep_usage("Usage: grep [OPTION]... PATTERNS [FILE]...") }
++        let first: str = std.text.from_utf8_lossy(first_b.view_of())
++        push_grep_patterns(mut raw_patterns, first)
++        o.pattern_from_positional = true
++    }
++    for p in raw_patterns { o.patterns.push(p.clone()) }
++    if o.patterns.len() > 0 { o.query = o.patterns[0].clone() }
++    o.roots = raw_pos
++    o.before = before_val ?? ctx_val ?? 0
++    o.after = after_val ?? ctx_val ?? 0
++    if o.dir_mode is DirMode.Recurse {
++        if o.roots.len() == 0 {
++            o.implicit_root = true
++            o.roots.push(path_bytes(b"."))
++        }
++    } else if o.roots.len() == 0 {
++        o.roots.push(path_bytes(b"-"))
++    }
++    for g in glob_specs {
++        validate_glob(g)?
++        o.globs.push(walk.Glob.parse(g))
++    }
++    o.case_mode = o.case_mode
++    o.ignore_case = resolve_case(o.case_mode, o.patterns.view_of(), false, .Default)
++    // GNU grep -v -o prints nothing: inverted lines have no matching spans. Quiet keeps the
++    // selected-line exit status while suppressing output.
++    if o.invert && o.only_matching && (o.mode is Mode.Lines) { o.quiet = true }
++    o
++}
++
++priv fn grep_regex_meta(c: u8) -> bool {
++    c == '.' || c == '*' || c == '+' || c == '?' || c == '(' || c == ')' || c == '['
++        || c == ']' || c == '{' || c == '}' || c == '|' || c == '^' || c == '$' || c == '\\'
++}
++
++priv fn push_word_start(mut out: std.bytes.Bytes, pcre: bool) {
++    if pcre { out.push_str("(?<!\\w)(?=\\w)") } else { out.push_str("\\b{start}") }
++}
++
++priv fn push_word_end(mut out: std.bytes.Bytes, pcre: bool) {
++    if pcre { out.push_str("(?<=\\w)(?!\\w)") } else { out.push_str("\\b{end}") }
++}
++
++priv fn copy_bracket(mut out: std.bytes.Bytes, pat: str, mut i: u64) {
++    out.push_byte('[')
++    i += 1
++    if i < pat.len && pat.byte(i) == '^' { out.push_byte('^'); i += 1 }
++    if i < pat.len && pat.byte(i) == ']' { out.push_byte(']'); i += 1 }
++    while i < pat.len {
++        let b: u8 = pat.byte(i)
++        out.push_byte(b)
++        i += 1
++        if b == '\\' && i < pat.len {
++            out.push_byte(pat.byte(i))
++            i += 1
++        } else if b == ']' {
++            break
++        }
++    }
++}
++
++/// Translates a POSIX basic regular expression into Rust-regex (or PCRE2) syntax.
++pub fn bre_to_rust(pat: str, pcre: bool) -> (str, bool) {
++    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pat.len + 16)
++    let needs_pcre: bool = false
++    let i: u64 = 0
++    let at_branch_start: bool = true
++    while i < pat.len {
++        let c: u8 = pat.byte(i)
++        if c == '[' {
++            copy_bracket(mut out, pat, mut i)
++            at_branch_start = false
++            continue
++        }
++        if c == '\\' {
++            if i + 1 >= pat.len {
++                out.push_byte('\\')
++                i += 1
++                continue
++            }
++            let e: u8 = pat.byte(i + 1)
++            i += 2
++            if e == '(' { out.push_byte('('); at_branch_start = true }
++            else if e == ')' { out.push_byte(')'); at_branch_start = false }
++            else if e == '{' { out.push_byte('{'); at_branch_start = false }
++            else if e == '}' { out.push_byte('}'); at_branch_start = false }
++            else if e == '+' { out.push_byte('+'); at_branch_start = false }
++            else if e == '?' { out.push_byte('?'); at_branch_start = false }
++            else if e == '|' { out.push_byte('|'); at_branch_start = true }
++            else if e == '<' { push_word_start(mut out, pcre); at_branch_start = false }
++            else if e == '>' { push_word_end(mut out, pcre); at_branch_start = false }
++            else if e >= '1' && e <= '9' {
++                needs_pcre = true
++                out.push_byte('\\')
++                out.push_byte(e)
++                at_branch_start = false
++            }
++            else if e == 'b' || e == 'B' || e == 'w' || e == 'W' || e == 's' || e == 'S'
++                || e == 'd' || e == 'D' || e == 'A' || e == 'z' {
++                out.push_byte('\\')
++                out.push_byte(e)
++                at_branch_start = false
++            }
++            else {
++                if grep_regex_meta(e) { out.push_byte('\\') }
++                out.push_byte(e)
++                at_branch_start = false
++            }
++            continue
++        }
++        if c == '^' {
++            if at_branch_start { out.push_byte('^') } else { out.push_str("\\^") }
++            i += 1
++            continue
++        }
++        if c == '$' {
++            let special: bool = i + 1 == pat.len
++                || (i + 2 < pat.len && pat.byte(i + 1) == '\\' && (pat.byte(i + 2) == ')' || pat.byte(i + 2) == '|'))
++            if special { out.push_byte('$') } else { out.push_str("\\$") }
++            i += 1
++            at_branch_start = false
++            continue
++        }
++        if c == '*' {
++            if at_branch_start { out.push_str("\\*") } else { out.push_byte('*') }
++            i += 1
++            at_branch_start = false
++            continue
++        }
++        if c == '(' || c == ')' || c == '{' || c == '}' || c == '+' || c == '?' || c == '|' {
++            out.push_byte('\\')
++            out.push_byte(c)
++            i += 1
++            at_branch_start = false
++            continue
++        }
++        out.push_byte(c)
++        i += 1
++        at_branch_start = false
++    }
++    let res: str = try { out.to_str()? } catch { std.Malformed { .. } => pat.clone() }
++    (res, needs_pcre)
++}
++
++/// Translates a POSIX extended regular expression into Rust-regex (or PCRE2) syntax.
++pub fn ere_to_rust(pat: str, pcre: bool) -> (str, bool) {
++    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pat.len + 16)
++    let needs_pcre: bool = false
++    let i: u64 = 0
++    while i < pat.len {
++        let c: u8 = pat.byte(i)
++        if c == '[' {
++            copy_bracket(mut out, pat, mut i)
++            continue
++        }
++        if c == '\\' {
++            if i + 1 >= pat.len {
++                out.push_byte('\\')
++                i += 1
++                continue
++            }
++            let e: u8 = pat.byte(i + 1)
++            i += 2
++            if e == '<' { push_word_start(mut out, pcre) }
++            else if e == '>' { push_word_end(mut out, pcre) }
++            else if e >= '1' && e <= '9' {
++                needs_pcre = true
++                out.push_byte('\\')
++                out.push_byte(e)
++            }
++            else {
++                out.push_byte('\\')
++                out.push_byte(e)
++            }
++            continue
++        }
++        out.push_byte(c)
++        i += 1
++    }
++    let res: str = try { out.to_str()? } catch { std.Malformed { .. } => pat.clone() }
++    (res, needs_pcre)
++}
++
++/// Applies the selected GNU grep regex dialect to every pattern in `opts`.
++pub fn translate_grep_patterns(mut opts: Options) {
++    if opts.grep_regex is .Fixed {
++        opts.fixed = true
++        opts.engine = .Default
++        return
++    }
++    if opts.grep_regex is .Perl {
++        opts.fixed = false
++        opts.engine = .Pcre2
++        return
++    }
++    opts.fixed = false
++    let any_pcre: bool = false
++    for p in opts.patterns {
++        let (_, need): (str, bool) = if opts.grep_regex is .Basic { bre_to_rust(p, false) } else { ere_to_rust(p, false) }
++        if need { any_pcre = true }
++    }
++    let translated: Vec<str> = Vec.with_capacity(opts.patterns.len())
++    for p in opts.patterns {
++        let (t, _): (str, bool) = if opts.grep_regex is .Basic { bre_to_rust(p, any_pcre) } else { ere_to_rust(p, any_pcre) }
++        translated.push(t)
++    }
++    opts.patterns = translated
++    if opts.patterns.len() > 0 { opts.query = opts.patterns[0].clone() }
++    opts.engine = if any_pcre { .Pcre2 } else { .Default }
++}
+diff -ruN a/apps/bgrep/main.blood b/apps/bgrep/main.blood
+--- a/apps/bgrep/main.blood	2026-12-23 08:47:54.000000000 +1300
++++ b/apps/bgrep/main.blood	2026-12-29 11:39:47.148350732 +1300
+@@ -193,17 +193,17 @@
+             let ok: bool = try {
+                 loop { if raw.read_from_fd(fd0, 4096)? == 0 { break } }
+                 true
+-            } catch { std.os.Errno { code } => fail Fault.Usage { msg: fmt_errno_msg("<stdin>", code) } }
++            } catch { std.os.Errno { code } => fail Fault.Usage { msg: fmt_errno_msg_for("<stdin>", code, opts.grep_mode) } }
+             let _ = ok
+         } else {
+             let fd: std.os.Fd = try { std.os.open_bytes(pf_os.view_of(), std.os.O_RDONLY, 0)? } catch {
+-                std.os.Errno { code } => fail Fault.Usage { msg: fmt_errno_msg(pf_shown, code) },
++                std.os.Errno { code } => fail Fault.Usage { msg: fmt_errno_msg_for(pf_shown, code, opts.grep_mode) },
+             }
+             defer std.os.close_quiet(move fd)
+             let ok: bool = try {
+                 loop { if raw.read_from_fd(fd, 4096)? == 0 { break } }
+                 true
+-            } catch { std.os.Errno { code } => fail Fault.Usage { msg: fmt_errno_msg(pf_shown, code) } }
++            } catch { std.os.Errno { code } => fail Fault.Usage { msg: fmt_errno_msg_for(pf_shown, code, opts.grep_mode) } }
+             let _ = ok
+         }
+         let v: [u8] = raw.view_of()
+@@ -274,7 +274,7 @@
+ priv fn note_unit_errno(shown: str, opts: Options, code: i32, mut status: RunResult) needs { std.sys.Stdio } fails { std.os.Errno } {
+     if code == std.os.EPIPE { fail std.os.Errno { code } }
+     status.had_error = true
+-    if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(shown, code)) }
++    if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg_for(shown, code, opts.grep_mode)) }
+ }
+ 
+ /// Records one search unit's hit; a unit that could not be searched matched nothing.
+@@ -388,7 +388,7 @@
+             let here: bool = try { stat_of(p.view_of(), mut st)?; true } catch {
+                 std.os.Errno { code } => {
+                     had_error = true
+-                    if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(p.view_of(), code)) }
++                    if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg_for(p.view_of(), code, opts.grep_mode)) }
+                     false
+                 },
+             }
+@@ -424,7 +424,7 @@
+         let here: bool = try { stat_of(root.view_of(), mut st)?; true } catch {
+             std.os.Errno { code } => {
+                 out.had_error = true
+-                if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(root.view_of(), code)) }
++                if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg_for(root.view_of(), code, opts.grep_mode)) }
+                 false
+             },
+         }
+@@ -457,7 +457,7 @@
+         }
+         if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+     }
+-    if opts.implicit_root && !(opts.mode is Mode.Files) && totals.searches == 0 {
++    if opts.implicit_root && !opts.grep_mode && !(opts.mode is Mode.Files) && totals.searches == 0 {
+         out.had_error = true
+         if !opts.no_messages {
+             std.sys.Stdio.eprintln("bgrep: No files were searched, which means bgrep probably applied a filter you didn't expect.
+@@ -476,10 +476,19 @@
+ }
+ 
+ priv fn run_with_raw_args(raw_words: Vec<std.bytes.Bytes>) -> RunResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, std.sys.Clock } fails { Fault, std.sys.IoError, Malformed, std.os.Errno, regex.Refused, NotFound } {
+-    check_argv_utf8_cli(raw_words.view_of(), std.os.target_os())?
+-    let eff_argv: Vec<std.bytes.Bytes> = expand_config_argv_bytes(raw_words.view_of())
+-    let opts: Options = parse_argv_bytes(eff_argv.view_of())?
++    run_with_raw_args_mode(raw_words, .Bgrep)
++}
++
++pub fn run_with_raw_args_mode(raw_words: Vec<std.bytes.Bytes>, inv: Invocation) -> RunResult needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, std.sys.Clock } fails { Fault, std.sys.IoError, Malformed, std.os.Errno, regex.Refused, NotFound } {
++    let opts: Options = if is_grep_invocation(inv) {
++        parse_grep_argv_bytes(raw_words.view_of(), inv)?
++    } else {
++        check_argv_utf8_cli(raw_words.view_of(), std.os.target_os())?
++        let eff_argv: Vec<std.bytes.Bytes> = expand_config_argv_bytes(raw_words.view_of())
++        parse_argv_bytes(eff_argv.view_of())?
++    }
+     let used_stdin_patterns: bool = if opts.pattern_files.len() > 0 { load_pattern_files(mut opts)? } else { false }
++    if opts.grep_mode { translate_grep_patterns(mut opts) }
+     if !(opts.mode is .Files) && (budget_spent(opts.limit) || (opts.patterns.len() == 0 && opts.pattern_files.len() > 0 && !opts.invert)) {
+         return RunResult { matched: false, had_error: false, quiet: opts.quiet }
+     }
+@@ -496,7 +505,7 @@
+     let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+     let ctx: Ctx = Ctx.new(opts.before, opts.after)
+ 
+-    let implicit_stdin: bool = opts.implicit_root && !used_stdin_patterns && !(opts.mode is .Files) && stdin_is_readable()
++    let implicit_stdin: bool = opts.implicit_root && !opts.grep_mode && !used_stdin_patterns && !(opts.mode is .Files) && stdin_is_readable()
+     let sole_stdin: bool = implicit_stdin || (opts.roots.len() == 1 && std.bytes.eq(opts.roots[0].view_of(), b"-") && !(opts.mode is .Files))
+     apply_output_defaults(mut opts, OutputEnv { stdout_tty, single_file: sole_stdin || is_single_file_root(opts), sole_stdin })
+     opts.walk_mmap = std.os.linux() && !(opts.mmap is MmapMode.Never)
+@@ -555,12 +564,21 @@
+             let root_mode: u16 = try { stat_root_mode(root.view_of())? } catch {
+                 std.os.Errno { code } => {
+                     status.had_error = true
+-                    if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(root.view_of(), code)) }
++                    if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg_for(root.view_of(), code, opts.grep_mode)) }
+                     continue
+                 },
+             }
+             let root_kind: u16 = root_mode & 0xF000u16
+             if root_kind == 0x4000u16 {
++                if opts.dir_mode is DirMode.Skip { continue }
++                if opts.dir_mode is DirMode.Read {
++                    status.had_error = true
++                    if !opts.no_messages {
++                        let shown: str = std.text.from_utf8_lossy(root.view_of())
++                        std.sys.Stdio.eprintln("grep: $shown: Is a directory")
++                    }
++                    continue
++                }
+                 if !opts.is_sorted() && workers > 1 && opts.roots.len() > 1 {
+                     pending_dirs.push(root.clone())
+                 } else {
+@@ -573,6 +591,7 @@
+                     if dir_out.matched { status.matched = true; if opts.stop_on_match() { break } }
+                 }
+             } else {
++                if opts.device_mode is DeviceMode.Skip && root_kind != 0x8000u16 { continue }
+                 if pending_dirs.len() > 0 {
+                     let dir_out: ParDirOutcome = par_search_dirs_unsorted(pending_dirs.view_of(), prefix_mode, opts, e, color, workers, sink_mode, mut totals, mut sink, mut ctx)?
+                     pending_dirs.clear()
+@@ -603,7 +622,7 @@
+             if dir_out.had_error { status.had_error = true }
+             if dir_out.matched { status.matched = true }
+         }
+-        if opts.implicit_root && !(opts.mode is .Files) && totals.searches == 0 {
++        if opts.implicit_root && !opts.grep_mode && !(opts.mode is .Files) && totals.searches == 0 {
+             status.had_error = true
+             if !opts.no_messages {
+                 std.sys.Stdio.eprintln("bgrep: No files were searched, which means bgrep probably applied a filter you didn't expect.
+@@ -611,6 +630,9 @@
+             }
+         }
+     }
++    if opts.grep_mode && opts.mode is Mode.FilesWithoutMatch {
++        status.matched = totals.matched_files > 0
++    }
+     push_run_summary(mut sink, opts, totals, elapsed_since(run_start_ns))
+     flush(mut sink)?
+     status
+@@ -680,11 +702,12 @@
+             std.os.Errno { .. } => .None,
+         }
+         let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
++        let inv: Invocation = invocation_from_argv0(std.os.argv0_bytes())
+         let outcome: MainExit = try {
+-            MainExit.Code { code: exit_code_for(run_with_raw_args(raw_args)?) }
++            MainExit.Code { code: exit_code_for(run_with_raw_args_mode(raw_args, inv)?) }
+         } catch {
+-            Fault.Help => write_info_line(help_text()),
+-            Fault.Version => write_info_line(VERSION_TEXT),
++            Fault.Help => if is_grep_invocation(inv) { write_info_line(grep_help_text()) } else { write_info_line(help_text()) },
++            Fault.Version => if is_grep_invocation(inv) { write_info_line(grep_version_text()) } else { write_info_line(VERSION_TEXT) },
+             Fault.TypeList => {
+                 let eff_argv: Vec<std.bytes.Bytes> = expand_config_argv_bytes(raw_args.view_of())
+                 write_info_line(format_type_list_for_argv_bytes(eff_argv.view_of()))
+diff -ruN a/apps/bgrep/output/body.blood b/apps/bgrep/output/body.blood
+--- a/apps/bgrep/output/body.blood	2026-12-23 08:47:54.000000000 +1300
++++ b/apps/bgrep/output/body.blood	2026-12-29 11:43:27.834820535 +1300
+@@ -306,9 +306,9 @@
+                     break
+                 }
+             }
+-            push_color_open(mut out, fmt.colors.matched)
++            push_color_open_fmt(mut out, fmt.colors.matched, fmt)
+             std.bytes.Bytes.push_bytes(mut out, head[run_start..run_end])
+-            std.bytes.Bytes.push_str(mut out, ANSI_RESET)
++            std.bytes.Bytes.push_str(mut out, reset_for(fmt))
+             at = run_end
+         }
+         if at < cut { std.bytes.Bytes.push_bytes(mut out, head[at..cut]) }
+@@ -378,9 +378,9 @@
+         let sm: Submatch = subs[k]
+         if sm.start > at { std.bytes.Bytes.push_bytes(mut out, body[at..sm.start]) }
+         if sm.end > sm.start {
+-            push_color_open(mut out, fmt.colors.matched)
++            push_color_open_fmt(mut out, fmt.colors.matched, fmt)
+             std.bytes.Bytes.push_bytes(mut out, body[sm.start..sm.end])
+-            std.bytes.Bytes.push_str(mut out, ANSI_RESET)
++            std.bytes.Bytes.push_str(mut out, reset_for(fmt))
+         }
+         at = sm.end
+     }
+@@ -464,14 +464,14 @@
+             for k in 0..subs.len {
+                 let sm: Submatch = subs[k]
+                 if sm.start > at {
+-                    if in_color { std.bytes.Bytes.push_str(mut out, ANSI_RESET); in_color = false }
++                    if in_color { std.bytes.Bytes.push_str(mut out, reset_for(fmt)); in_color = false }
+                     std.bytes.Bytes.push_bytes(mut out, body[at..sm.start])
+                 }
+                 if mcol {
+                     tmp.clear()
+                     push_expanded_match_cur(mut tmp, body, sm, k, caps, tpl, e, mut pcre_cur)
+                     if tmp.len() > 0 {
+-                        if !in_color { push_color_open(mut out, fmt.colors.matched); in_color = true }
++                        if !in_color { push_color_open_fmt(mut out, fmt.colors.matched, fmt); in_color = true }
+                         std.bytes.Bytes.push_bytes(mut out, tmp.view_of())
+                     }
+                 } else {
+@@ -479,7 +479,7 @@
+                 }
+                 at = sm.end
+             }
+-            if in_color { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++            if in_color { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+             if at < body.len { std.bytes.Bytes.push_bytes(mut out, body[at..body.len]) }
+             if suffix.len > 0 { std.bytes.Bytes.push_bytes(mut out, suffix) }
+             finish_line_nl(mut out, suffix, fmt)
+@@ -500,7 +500,7 @@
+             let mcol: bool = fmt.has_match_color()
+             if (mcol && subs.len > 0) || hcol {
+                 let body_end: u64 = if hcol { line_body_len_opt(text, fmt) } else { text.len }
+-                if hcol { push_color_open(mut out, fmt.colors.highlight) }
++                if hcol { push_color_open_fmt(mut out, fmt.colors.highlight, fmt) }
+                 let at: u64 = 0
+                 let k: u64 = 0
+                 while mcol && k < subs.len {
+@@ -526,18 +526,18 @@
+                             break
+                         }
+                     }
+-                    push_color_open(mut out, fmt.colors.matched)
++                    push_color_open_fmt(mut out, fmt.colors.matched, fmt)
+                     std.bytes.Bytes.push_bytes(mut out, text[run_start..run_end])
+                     if hcol {
+-                        push_color_open(mut out, fmt.colors.highlight)
++                        push_color_open_fmt(mut out, fmt.colors.highlight, fmt)
+                     } else {
+-                        std.bytes.Bytes.push_str(mut out, ANSI_RESET)
++                        std.bytes.Bytes.push_str(mut out, reset_for(fmt))
+                     }
+                     at = run_end
+                 }
+                 if at < body_end { std.bytes.Bytes.push_bytes(mut out, text[at..body_end]) }
+                 if hcol {
+-                    std.bytes.Bytes.push_str(mut out, ANSI_RESET)
++                    std.bytes.Bytes.push_str(mut out, reset_for(fmt))
+                     if body_end < text.len { std.bytes.Bytes.push_bytes(mut out, text[body_end..text.len]) }
+                 }
+             } else {
+diff -ruN a/apps/bgrep/output/multiline.blood b/apps/bgrep/output/multiline.blood
+--- a/apps/bgrep/output/multiline.blood	2026-12-23 08:47:54.000000000 +1300
++++ b/apps/bgrep/output/multiline.blood	2026-12-29 11:43:27.835204128 +1300
+@@ -145,22 +145,22 @@
+                 if seg.len > max_col {
+                     if fmt.max_columns_preview {
+                         let cut: u64 = preview_cut_pos(seg, max_col)
+-                        if mcol && cut > 0 { push_color_open(mut out, fmt.colors.matched) }
++                        if mcol && cut > 0 { push_color_open_fmt(mut out, fmt.colors.matched, fmt) }
+                         std.bytes.Bytes.push_bytes(mut out, seg[0..cut])
+-                        if mcol && cut > 0 { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++                        if mcol && cut > 0 { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+                         std.bytes.Bytes.push_str(mut out, " [... 0 more matches]")
+                     } else {
+                         std.bytes.Bytes.push_str(mut out, "[Omitted long matching line]")
+                     }
+                 } else if seg.len > 0 {
+-                    if mcol { push_color_open(mut out, fmt.colors.matched) }
++                    if mcol { push_color_open_fmt(mut out, fmt.colors.matched, fmt) }
+                     std.bytes.Bytes.push_bytes(mut out, seg)
+-                    if mcol { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++                    if mcol { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+                 }
+             } else if seg.len > 0 {
+-                if mcol { push_color_open(mut out, fmt.colors.matched) }
++                if mcol { push_color_open_fmt(mut out, fmt.colors.matched, fmt) }
+                 std.bytes.Bytes.push_bytes(mut out, seg)
+-                if mcol { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++                if mcol { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+             }
+             push_line_term(mut out, fmt)
+             if nl >= span_bytes.len { break }
+@@ -431,7 +431,7 @@
+ pub fn search_multiline_slice(
+     path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck,
+     mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape,
+-) -> FileHit fails { std.os.Errno, NotFound } {
++) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+     search_multiline_slice_with(path, opts, e, color, data, check, .None, mut sink, mut ctx, paint, shape)?
+ }
+ 
+@@ -819,7 +819,7 @@
+ priv fn search_multiline_until(
+     path: [u8], opts: Options, e: Engine, color: bool, data: [u8], stop: Option<(u64, u64)>,
+     mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape,
+-) -> FileHit fails { std.os.Errno, NotFound } {
++) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+     match stop {
+         .None => search_multiline_slice(path, opts, e, color, data, BinaryCheck.Checked, mut sink, mut ctx, paint, shape)?,
+         .Some(cut_at) => {
+@@ -838,7 +838,7 @@
+ priv fn run_multiline_binary_buf(
+     path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, at: u64,
+     mut buf: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+-) -> FileHit fails { std.os.Errno, NotFound } {
++) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+     if binary_scans_full(opts) {
+         let paint: Paint = make_paint(path, opts, color, shape)
+         return search_multiline_slice_with(path, opts, e, color, buf.view_of(), BinaryCheck.Checked, .Some(at), mut sink, mut ctx, paint, shape)?
+diff -ruN a/apps/bgrep/output/render.blood b/apps/bgrep/output/render.blood
+--- a/apps/bgrep/output/render.blood	2026-12-23 08:47:54.000000000 +1300
++++ b/apps/bgrep/output/render.blood	2026-12-29 11:43:27.834999836 +1300
+@@ -187,22 +187,22 @@
+                         if fmt.max_columns_preview {
+                             let tv: [u8] = tout
+                             let cut: u64 = preview_cut_pos(tv, max_col)
+-                            if mcol && cut > 0 { push_color_open(mut out, fmt.colors.matched) }
++                            if mcol && cut > 0 { push_color_open_fmt(mut out, fmt.colors.matched, fmt) }
+                             std.bytes.Bytes.push_bytes(mut out, tv[0..cut])
+-                            if mcol && cut > 0 { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++                            if mcol && cut > 0 { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+                             std.bytes.Bytes.push_str(mut out, " [... 0 more matches]")
+                         } else {
+                             std.bytes.Bytes.push_str(mut out, "[Omitted long matching line]")
+                         }
+                     } else if tout.len > 0 {
+-                        if mcol { push_color_open(mut out, fmt.colors.matched) }
++                        if mcol { push_color_open_fmt(mut out, fmt.colors.matched, fmt) }
+                         std.bytes.Bytes.push_bytes(mut out, tout)
+-                        if mcol { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++                        if mcol { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+                     }
+                 } else if tout.len > 0 {
+-                    if mcol { push_color_open(mut out, fmt.colors.matched) }
++                    if mcol { push_color_open_fmt(mut out, fmt.colors.matched, fmt) }
+                     std.bytes.Bytes.push_bytes(mut out, tout)
+-                    if mcol { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++                    if mcol { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+                 }
+             },
+             Option.None => {
+@@ -212,22 +212,22 @@
+                     if span.len > max_col {
+                         if fmt.max_columns_preview {
+                             let cut: u64 = preview_cut_pos(span, max_col)
+-                            if mcol && cut > 0 { push_color_open(mut out, fmt.colors.matched) }
++                            if mcol && cut > 0 { push_color_open_fmt(mut out, fmt.colors.matched, fmt) }
+                             std.bytes.Bytes.push_bytes(mut out, span[0..cut])
+-                            if mcol && cut > 0 { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++                            if mcol && cut > 0 { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+                             std.bytes.Bytes.push_str(mut out, " [... 0 more matches]")
+                         } else {
+                             std.bytes.Bytes.push_str(mut out, "[Omitted long matching line]")
+                         }
+                     } else if span.len > 0 {
+-                        if mcol { push_color_open(mut out, fmt.colors.matched) }
++                        if mcol { push_color_open_fmt(mut out, fmt.colors.matched, fmt) }
+                         std.bytes.Bytes.push_bytes(mut out, span)
+-                        if mcol { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++                        if mcol { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+                     }
+                 } else if span.len > 0 {
+-                    if mcol { push_color_open(mut out, fmt.colors.matched) }
++                    if mcol { push_color_open_fmt(mut out, fmt.colors.matched, fmt) }
+                     std.bytes.Bytes.push_bytes(mut out, span)
+-                    if mcol { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++                    if mcol { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+                 }
+             },
+         }
+@@ -312,9 +312,9 @@
+         push_vimgrep_omitted(mut out, rv, adj_subs, adj_subs.len, kind, fmt)
+     } else if fmt.has_match_color() && asm.end > asm.start {
+         if asm.start > 0 { std.bytes.Bytes.push_bytes(mut out, rv[0..asm.start]) }
+-        push_color_open(mut out, fmt.colors.matched)
++        push_color_open_fmt(mut out, fmt.colors.matched, fmt)
+         std.bytes.Bytes.push_bytes(mut out, rv[asm.start..asm.end])
+-        std.bytes.Bytes.push_str(mut out, ANSI_RESET)
++        std.bytes.Bytes.push_str(mut out, reset_for(fmt))
+         if asm.end < rv.len { std.bytes.Bytes.push_bytes(mut out, rv[asm.end..rv.len]) }
+         finish_line_nl(mut out, suffix, fmt)
+     } else {
+@@ -411,7 +411,7 @@
+         Option.None => {
+             // Plain rows (no colour, no trim, no `-M`) are the 32k-match hot path: copy `text`
+             // straight into the sink, one row per match, flushing at every chunk boundary.
+-            if (fmt.max_columns is Option.None) && !fmt.color && !fmt.trim && !fmt.crlf && fmt.term == NL {
++            if (fmt.max_columns is Option.None) && !fmt.color && !fmt.trim && !fmt.crlf && !fmt.initial_tab && fmt.term == NL {
+                 let needs_nl: bool = text.len == 0 || text[text.len - 1] != NL
+                 for k in 0..subs.len {
+                     let sm: Submatch = subs[k]
+@@ -461,7 +461,7 @@
+ 
+ /// Appends matching lines of a block using `fmt` prefix/colour settings and optional replacement.
+ pub fn render_human(mut out: std.bytes.Bytes, path: [u8], data: [u8], scan: Scan, first_line: u64, base: u64, field_sep: str, fmt: Format, replace: Option<str>, e: Engine) {
+-    if !fmt.color && !fmt.null_sep && !fmt.show_col && !fmt.show_offset && !fmt.crlf && (fmt.term == NL) && !fmt.trim && (fmt.max_columns is Option.None) && (replace is Option.None) {
++    if !fmt.color && !fmt.null_sep && !fmt.show_col && !fmt.show_offset && !fmt.crlf && !fmt.initial_tab && (fmt.term == NL) && !fmt.trim && (fmt.max_columns is Option.None) && (replace is Option.None) {
+         let base_ln: u64 = first_line - 1
+         for i in 0..scan.lines.len() {
+             let lm: LineMatch = scan.lines[i]
+diff -ruN a/apps/bgrep/output.blood b/apps/bgrep/output.blood
+--- a/apps/bgrep/output.blood	2026-12-23 08:47:54.000000000 +1300
++++ b/apps/bgrep/output.blood	2026-12-29 11:43:27.835344434 +1300
+@@ -34,6 +34,12 @@
+     /// The byte that ends one printed record: NUL under `--null-data`, else `\n`.
+     pub term: u8 = NL,
+     pub trim: bool = false,
++    /// GNU grep `-T`: put a tab between the prefix and the line body.
++    pub initial_tab: bool = false,
++    /// Width GNU grep `-T` pads line numbers to.
++    pub line_number_width: u64 = 0,
++    /// GNU grep mode: binary notices go to stderr with grep's wording.
++    pub grep_mode: bool = false,
+     pub max_columns: Option<u64>,
+     pub max_columns_preview: bool = false,
+     pub colors: ColorSpecs = ColorSpecs.default(),
+@@ -78,6 +84,9 @@
+         crlf: opts.crlf,
+         term: record_term(opts),
+         trim: opts.trim,
++        initial_tab: opts.initial_tab,
++        line_number_width: opts.tab_width,
++        grep_mode: opts.grep_mode,
+         max_columns: opts.max_columns,
+         max_columns_preview: opts.max_columns_preview,
+         colors: opts.colors,
+@@ -130,6 +139,28 @@
+     }
+ }
+ 
++/// The reset sequence for the active output dialect.
++pub fn reset_for(fmt: Format) -> str {
++    if fmt.grep_mode { "\x1b[m\x1b[K" } else { ANSI_RESET }
++}
++
++/// [[push_color_open]] with GNU grep's SGR sequences when `fmt.grep_mode` is set.
++pub fn push_color_open_fmt(mut out: std.bytes.Bytes, spec: ColorSpec, fmt: Format) {
++    if fmt.grep_mode {
++        match spec.fg {
++            TermColor.Ansi { code } => {
++                if spec.bold && code == 1u8 { std.bytes.Bytes.push_str(mut out, "\x1b[01;31m\x1b[K") }
++                else if code == 5u8 { std.bytes.Bytes.push_str(mut out, "\x1b[35m\x1b[K") }
++                else if code == 2u8 { std.bytes.Bytes.push_str(mut out, "\x1b[32m\x1b[K") }
++                else { push_color_open(mut out, spec) }
++            },
++            _ => push_color_open(mut out, spec),
++        }
++        return
++    }
++    push_color_open(mut out, spec)
++}
++
+ /// Appends `termcolor::Ansi::set_color` SGR escape sequence for `spec`.
+ pub fn push_color_open(mut out: std.bytes.Bytes, spec: ColorSpec) {
+     std.bytes.Bytes.push_str(mut out, ANSI_RESET)
+@@ -363,7 +394,15 @@
+ 
+ /// Appends ripgrep's binary-file notice (`binary file matches` for explicit CLI files, or
+ /// `WARNING: stopped searching binary file after match` when a NUL appears after output).
+-pub fn push_binary_notice(mut out: std.bytes.Bytes, path: [u8], fmt: Format, notice: BinaryNotice, at: u64) {
++pub fn push_binary_notice(mut out: std.bytes.Bytes, path: [u8], fmt: Format, notice: BinaryNotice, at: u64) needs { std.os.Libc } {
++    if fmt.grep_mode {
++        let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 48)
++        msg.push_str("grep: ")
++        msg.push_bytes(path)
++        msg.push_str(": binary file matches\n")
++        let _ = try { std.os.write_raw_all(2, msg.view_of())?; true } catch { std.os.Errno { .. } => false }
++        return
++    }
+     if fmt.show_path {
+         push_path_styled(mut out, path, fmt)
+         std.bytes.Bytes.push_str(mut out, ": ")
+@@ -460,9 +499,9 @@
+         }
+         std.bytes.Bytes.push_str(mut out, "\x1b\\")
+     }
+-    if fmt.color { push_color_open(mut out, fmt.colors.path) }
++    if fmt.color { push_color_open_fmt(mut out, fmt.colors.path, fmt) }
+     std.bytes.Bytes.push_bytes(mut out, path)
+-    if fmt.color { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++    if fmt.color { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+     if link { std.bytes.Bytes.push_str(mut out, "\x1b]8;;\x1b\\") }
+ }
+ 
+@@ -472,9 +511,20 @@
+     push_prefix_at(mut out, path, number, col, offset, LineKind.Match, field_sep, field_sep, fmt)
+ }
+ 
++priv fn push_padded_u64(mut out: std.bytes.Bytes, n: u64, width: u64) {
++    let digits: u64 = 1
++    let x: u64 = n
++    while x >= 10u64 { x /= 10u64; digits += 1 }
++    if width > digits {
++        for _ in 0..(width - digits) { std.bytes.Bytes.push_byte(mut out, ' ') }
++    }
++    std.bytes.Bytes.push_u64(mut out, n)
++}
++
+ /// Writes optional `path`, `line`, `column` (match lines only), and `byte_offset` prefixes.
+ pub fn push_prefix_at(mut out: std.bytes.Bytes, path: [u8], number: u64, col: Option<u64>, offset: u64, kind: LineKind, field_sep: str, ctx_sep: str, fmt: Format) {
+     let sep: str = if kind is LineKind.Match { field_sep } else { ctx_sep }
++    let any_prefix: bool = fmt.show_path || fmt.show_line || (fmt.show_col && col is Option.Some(_)) || fmt.show_offset
+     if fmt.show_path {
+         push_path_styled(mut out, path, fmt)
+         if fmt.null_sep {
+@@ -484,23 +534,24 @@
+         }
+     }
+     if fmt.show_line {
+-        if fmt.color { push_color_open(mut out, fmt.colors.line) }
+-        std.bytes.Bytes.push_u64(mut out, number)
+-        if fmt.color { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++        if fmt.color { push_color_open_fmt(mut out, fmt.colors.line, fmt) }
++        push_padded_u64(mut out, number, fmt.line_number_width)
++        if fmt.color { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+         std.bytes.Bytes.push_str(mut out, sep)
+     }
+     if fmt.show_col {
+         if col is Option.Some(c) {
+-            if fmt.color { push_color_open(mut out, fmt.colors.column) }
++            if fmt.color { push_color_open_fmt(mut out, fmt.colors.column, fmt) }
+             std.bytes.Bytes.push_u64(mut out, c)
+-            if fmt.color { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++            if fmt.color { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+             std.bytes.Bytes.push_str(mut out, sep)
+         }
+     }
+     if fmt.show_offset {
+-        if fmt.color { push_color_open(mut out, fmt.colors.column) }
+-        std.bytes.Bytes.push_u64(mut out, offset)
+-        if fmt.color { std.bytes.Bytes.push_str(mut out, ANSI_RESET) }
++        if fmt.color { push_color_open_fmt(mut out, fmt.colors.column, fmt) }
++        push_padded_u64(mut out, offset, fmt.line_number_width)
++        if fmt.color { std.bytes.Bytes.push_str(mut out, reset_for(fmt)) }
+         std.bytes.Bytes.push_str(mut out, sep)
+     }
++    if fmt.initial_tab && any_prefix { std.bytes.Bytes.push_byte(mut out, '\t') }
+ }
+diff -ruN a/apps/bgrep/search/multiline.blood b/apps/bgrep/search/multiline.blood
+--- a/apps/bgrep/search/multiline.blood	2026-12-23 08:47:54.000000000 +1300
++++ b/apps/bgrep/search/multiline.blood	2026-12-29 11:36:40.643773495 +1300
+@@ -86,6 +86,7 @@
+         && !opts.passthru
+         && !fmt.crlf
+         && !fmt.trim
++        && !fmt.initial_tab
+         && !fmt.color
+         && !opts.only_matching
+         && !use_heading(opts)
+diff -ruN a/apps/bgrep/walk/seq.blood b/apps/bgrep/walk/seq.blood
+--- a/apps/bgrep/walk/seq.blood	2026-12-23 08:47:54.000000000 +1300
++++ b/apps/bgrep/walk/seq.blood	2026-12-29 11:41:16.056166912 +1300
+@@ -97,6 +97,9 @@
+     match move loaded {
+         .Failed { code } => .Step { step: WalkFileStep.Done { res: .Err(code) } },
+         .Binary { at, stream } => {
++            if opts.skip_binary {
++                return .Step { step: WalkFileStep.Done { res: .Ok(emit_skipped_binary(shown, opts, fcfg.color, fcfg.shape, mut out)) } }
++            }
+             // No complete line before the NUL: avoid even reopening the file.
+             if !stream && !opts.binary && !(opts.mode is .FilesWithoutMatch) && at < HEAD_MAX && line_begin(scratch.view_of(), at) == 0 {
+                 if key is .Some(k) {
+@@ -179,6 +182,26 @@
+     shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg, frag_bytes: [u8],
+     mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+ ) -> WalkFileStep needs { std.os.Libc } {
++    if opts.initial_tab && opts.tab_width == 0 {
++        let o: Options = copy_options(opts)
++        let fd_opt: Option<std.os.Fd> = try { .Some(dir.open_file_at_in(names, off, len)?) } catch { std.os.Errno { .. } => .None }
++        match fd_opt {
++            .Some(fd) => {
++                o.tab_width = digits_u64(std.os.regular_file_size(fd))
++                std.os.close_quiet(move fd)
++            },
++            .None => o.tab_width = 19u64,
++        }
++        return search_walked_in_dir_with_opts(dir, names, off, len, shown, o, engine, fcfg, frag_bytes, mut scratch, mut out, mut ctx, mut log)
++    }
++    search_walked_in_dir_with_opts(dir, names, off, len, shown, opts, engine, fcfg, frag_bytes, mut scratch, mut out, mut ctx, mut log)
++}
++
++priv fn search_walked_in_dir_with_opts(
++    dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
++    shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg, frag_bytes: [u8],
++    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
++) -> WalkFileStep needs { std.os.Libc } {
+     if fcfg.shape is .Context { Ctx.begin_file(mut ctx) }
+     // `-z`: a compressed file (by case-insensitive suffix, or by magic in its first bytes) decodes
+     // into the same streaming search every walker already shares. A tool-only format runs its tool
+@@ -213,7 +236,7 @@
+         } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+         return WalkFileStep.Done { res: r }
+     }
+-    if fcfg.early_64k {
++    if fcfg.early_64k && !(opts.grep_mode && !opts.text) {
+         return WalkFileStep.Done { res: stream_64k_in_dir(dir, names, off, len, shown, opts, engine, fcfg, mut scratch, mut out, mut ctx) }
+     }
+     match load_walked_in_dir(dir, names, off, len, shown, opts, engine, fcfg, frag_bytes, mut scratch, mut out, mut ctx, mut log) {

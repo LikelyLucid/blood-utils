@@ -117,6 +117,29 @@
       };
       tools = lib.genAttrs names (n: if n == "sort" then sort else build n);
       tar = build "tar";
+      bgrep = pkgs.stdenvNoCC.mkDerivation {
+        pname = "bgrep";
+        version = "0.1.9";
+        src = upstream;
+        nativeBuildInputs = [
+          blood
+          llvm.clang
+          llvm.lld
+          pkgs.patchelf
+        ];
+        patches = [ ./src/grep/grep-mode.patch ];
+        buildPhase = ''
+          export HOME="$TMPDIR" BLOOD_CC="$(command -v clang)"
+          export BLOOD_JOBS=2 BLOOD_THREADS=2 BLOOD_JOBSERVER=off BLOOD_DAEMON=0
+          export BLOOD_CPU=x86-64-v3
+          mkdir -p "$out/bin"
+          blood --db "$TMPDIR/db" build bgrep.main --release -o "$out/bin/bgrep"
+          ln -s bgrep "$out/bin/grep"
+          ln -s bgrep "$out/bin/egrep"
+          ln -s bgrep "$out/bin/fgrep"
+        '';
+        dontInstall = true;
+      };
       bundle = pkgs.symlinkJoin {
         name = "blood-utils";
         paths = builtins.attrValues tools;
@@ -133,13 +156,31 @@
         type = "app";
         program = "${package}/bin/b${name}";
         meta.description = "Run the Blood implementation of ${name}";
-      }) (tools // { inherit tar; });
+      }) (tools // { inherit tar; }) // {
+        bgrep = {
+          type = "app";
+          program = "${bgrep}/bin/bgrep";
+          meta.description = "Run the Blood implementation of bgrep";
+        };
+      };
       packages.${system} = tools // {
         default = bundle;
-        inherit blood replacements tar;
+        inherit blood replacements tar bgrep;
         coverage = import ./tests/fuzz { inherit pkgs; };
       };
       checks.${system} = {
+        grep =
+          pkgs.runCommand "bgrep-grep-compat"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.gnugrep
+              ];
+            }
+            ''
+              python3 ${./tests/grep_compat.py} ${bgrep}/bin/bgrep ${pkgs.gnugrep}/bin/grep
+              touch "$out"
+            '';
         tar =
           pkgs.runCommand "btar-interop"
             {
@@ -182,6 +223,7 @@
           pkgs.jq
           pkgs.findutils
           pkgs.gnused
+          pkgs.gnugrep
           pkgs.gnutar
           pkgs.gzip
           pkgs.xz

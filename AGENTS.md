@@ -31,3 +31,9 @@ and portable commands. Do not install the unprefixed bundle globally to run test
 The separate tar package lives in `src/tar`. Keep it outside both bundles.
 Run `nix flake check` for GNU interoperability and extraction rejection tests.
 Use the tar section of the benchmark skill for archive workloads.
+
+The separate `bgrep` package lives in `src/grep` as a patch against the pinned
+upstream Blood source. It keeps ripgrep mode under `bgrep`/`rg` and adds GNU
+grep mode under `grep`/`egrep`/`fgrep`. Run `nix build .#bgrep` and
+`nix build .#checks.x86_64-linux.grep` after changing the patch. Keep
+`tests/grep_compat.py` in step with the supported GNU grep flags.
