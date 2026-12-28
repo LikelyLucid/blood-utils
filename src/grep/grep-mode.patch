@@ -253,8 +253,8 @@ diff -ruN a/apps/bgrep/file.blood b/apps/bgrep/file.blood
              return hit
 diff -ruN a/apps/bgrep/grep.blood b/apps/bgrep/grep.blood
 --- a/apps/bgrep/grep.blood	1970-01-01 12:00:00.000000000 +1200
-+++ b/apps/bgrep/grep.blood	2026-12-29 11:40:54.710346939 +1300
-@@ -0,0 +1,583 @@
++++ b/apps/bgrep/grep.blood	2026-12-29 12:04:31.007614000 +1300
+@@ -0,0 +1,581 @@
 +/// GNU grep command-line dialect, BRE/ERE translation, and invocation-name dispatch.
 +///
 +/// `bgrep` keeps ripgrep's flags when invoked as `bgrep` or `rg`. When the same executable is
@@ -404,7 +404,6 @@ diff -ruN a/apps/bgrep/grep.blood b/apps/bgrep/grep.blood
 +    let glob_specs: Vec<str> = []
 +    let raw_pos: Vec<std.bytes.Bytes> = []
 +    let pattern_supplied: bool = false
-+    let recursive: bool = false
 +    let after_val: Option<u64> = .None
 +    let before_val: Option<u64> = .None
 +    let ctx_val: Option<u64> = .None
@@ -446,8 +445,8 @@ diff -ruN a/apps/bgrep/grep.blood b/apps/bgrep/grep.blood
 +            else if name == "--quiet" || name == "--silent" { o.quiet = true }
 +            else if name == "--text" { o.text = true; o.binary = false; o.skip_binary = false }
 +            else if name == "--binary" { () }
-+            else if name == "--recursive" { recursive = true; o.dir_mode = .Recurse }
-+            else if name == "--dereference-recursive" { recursive = true; o.follow = true; o.dir_mode = .Recurse }
++            else if name == "--recursive" { o.dir_mode = .Recurse }
++            else if name == "--dereference-recursive" { o.follow = true; o.dir_mode = .Recurse }
 +            else if name == "--files-without-match" { o.mode = .FilesWithoutMatch }
 +            else if name == "--files-with-matches" { o.mode = .List }
 +            else if name == "--count" { o.mode = .Count }
@@ -565,8 +564,8 @@ diff -ruN a/apps/bgrep/grep.blood b/apps/bgrep/grep.blood
 +                else if c == 'q' { o.quiet = true }
 +                else if c == 'a' { o.text = true; o.binary = false; o.skip_binary = false }
 +                else if c == 'I' { o.skip_binary = true; o.binary = false; o.text = false }
-+                else if c == 'r' { recursive = true; o.dir_mode = .Recurse }
-+                else if c == 'R' { recursive = true; o.follow = true; o.dir_mode = .Recurse }
++                else if c == 'r' { o.dir_mode = .Recurse }
++                else if c == 'R' { o.follow = true; o.dir_mode = .Recurse }
 +                else if c == 'L' { o.mode = .FilesWithoutMatch }
 +                else if c == 'l' { o.mode = .List }
 +                else if c == 'c' { o.mode = .Count }
@@ -650,7 +649,6 @@ diff -ruN a/apps/bgrep/grep.blood b/apps/bgrep/grep.blood
 +        validate_glob(g)?
 +        o.globs.push(walk.Glob.parse(g))
 +    }
-+    o.case_mode = o.case_mode
 +    o.ignore_case = resolve_case(o.case_mode, o.patterns.view_of(), false, .Default)
 +    // GNU grep -v -o prints nothing: inverted lines have no matching spans. Quiet keeps the
 +    // selected-line exit status while suppressing output.
