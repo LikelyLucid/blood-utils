@@ -181,6 +181,18 @@
               python3 ${./tests/grep_compat.py} ${bgrep}/bin/bgrep ${pkgs.gnugrep}/bin/grep
               touch "$out"
             '';
+        grep-fuzz =
+          pkgs.runCommand "bgrep-grep-fuzz"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.gnugrep
+              ];
+            }
+            ''
+              python3 ${./tests/fuzz_grep.py} ${bgrep}/bin/bgrep ${pkgs.gnugrep}/bin/grep 1 300
+              touch "$out"
+            '';
         tar =
           pkgs.runCommand "btar-interop"
             {
